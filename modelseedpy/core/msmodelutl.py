@@ -547,6 +547,8 @@ class MSModelUtil:
             tempmodel = cobra.io.json.from_json(cobra.io.json.to_json(self.model))
         tempmodel.objective = solution["target"]
         pkgmgr = MSPackageManager.get_pkg_mgr(tempmodel)
+        # The media must be applied before any knockout below, because building
+        # the media resets exchange bounds and would undo a knocked-out exchange
         pkgmgr.getpkg("KBaseMediaPkg").build_package(solution["media"])
         objective = tempmodel.slim_optimize()
         logger.debug("Starting objective:" + str(objective))
@@ -554,52 +556,36 @@ class MSModelUtil:
         for key in types:
             for rxn_id in solution[key]:
                 rxnobj = tempmodel.reactions.get_by_id(rxn_id)
+                original_bounds = rxnobj.bounds
+                # Knocking out the gapfilled direction entirely, including a
+                # lower (upper) bound that forces flux in that direction
                 if solution[key][rxn_id] == ">":
-                    original_bound = rxnobj.upper_bound
-                    rxnobj.upper_bound = 0
-                    objective = tempmodel.slim_optimize()
-                    if math.isnan(objective) or objective < solution["minobjective"]:
-                        logger.info(
-                            rxn_id
-                            + solution[key][rxn_id]
-                            + " needed:"
-                            + str(objective)
-                            + " with min obj:"
-                            + str(solution["minobjective"])
-                        )
-                        rxnobj.upper_bound = original_bound
-                    else:
-                        removed_rxns.append(rxnobj)
-                        unneeded.append([rxn_id, solution[key][rxn_id], key])
-                        logger.info(
-                            rxn_id
-                            + solution[key][rxn_id]
-                            + " not needed:"
-                            + str(objective)
-                        )
+                    rxnobj.bounds = (min(rxnobj.lower_bound, 0), 0)
                 else:
-                    original_bound = rxnobj.lower_bound
-                    rxnobj.lower_bound = 0
-                    objective = tempmodel.slim_optimize()
-                    if math.isnan(objective) or objective < solution["minobjective"]:
-                        logger.info(
-                            rxn_id
-                            + solution[key][rxn_id]
-                            + " needed:"
-                            + str(objective)
-                            + " with min obj:"
-                            + str(solution["minobjective"])
-                        )
-                        rxnobj.lower_bound = original_bound
-                    else:
+                    rxnobj.bounds = (0, max(rxnobj.upper_bound, 0))
+                objective = tempmodel.slim_optimize()
+                if math.isnan(objective) or objective < solution["minobjective"]:
+                    logger.info(
+                        rxn_id
+                        + solution[key][rxn_id]
+                        + " needed:"
+                        + str(objective)
+                        + " with min obj:"
+                        + str(solution["minobjective"])
+                    )
+                    rxnobj.bounds = original_bounds
+                else:
+                    # Leaving the direction knocked out so later reactions are
+                    # tested for combinatorial effects. The reaction is only
+                    # deleted if no flux is left in either direction: an unneeded
+                    # reversal or an exchange the media opens the other way must
+                    # stay in the model
+                    if rxnobj.lower_bound == 0 and rxnobj.upper_bound == 0:
                         removed_rxns.append(rxnobj)
-                        unneeded.append([rxn_id, solution[key][rxn_id], key])
-                        logger.info(
-                            rxn_id
-                            + solution[key][rxn_id]
-                            + " not needed:"
-                            + str(objective)
-                        )
+                    unneeded.append([rxn_id, solution[key][rxn_id], key])
+                    logger.info(
+                        rxn_id + solution[key][rxn_id] + " not needed:" + str(objective)
+                    )
         if keep_changes:
             tempmodel.remove_reactions(removed_rxns)
             for items in unneeded:

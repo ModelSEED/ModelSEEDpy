@@ -745,8 +745,14 @@ class GapfillingPkg(BaseFBAPkg):
         output = {"reversed": {}, "new": {}}
         for reaction in self.model.reactions:
             if reaction.id in self.gapfilling_penalties:
+                # Label by net flux: the LP can cycle a reaction (both directions
+                # nonzero), and only the net direction is what the model needs
+                net_flux = (
+                    flux_values[reaction.id]["forward"]
+                    - flux_values[reaction.id]["reverse"]
+                )
                 if (
-                    flux_values[reaction.id]["forward"] > zero_threshold
+                    net_flux > zero_threshold
                     and "forward" in self.gapfilling_penalties[reaction.id]
                 ):
                     if "added" in self.gapfilling_penalties[reaction.id]:
@@ -756,7 +762,7 @@ class GapfillingPkg(BaseFBAPkg):
                         logger.debug(f"Reversed gapfilled reaction: {reaction.id} >")
                         output["reversed"][reaction.id] = ">"
                 elif (
-                    flux_values[reaction.id]["reverse"] > zero_threshold
+                    net_flux < -zero_threshold
                     and "reverse" in self.gapfilling_penalties[reaction.id]
                 ):
                     if "added" in self.gapfilling_penalties[reaction.id]:

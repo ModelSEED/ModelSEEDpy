@@ -374,6 +374,17 @@ class MSGapfill:
                 if item[0] == oitem[0] and item[1] == oitem[1]:
                     cumulative_solution.remove(oitem)
                     break
+        # test_solution left the solution media and target on the model, so this
+        # is the growth of the integrated model in the condition it was gapfilled in
+        solution["growth"] = self.model.slim_optimize()
+        if np.isnan(solution["growth"]) or (
+            solution["growth"] < solution["minobjective"]
+        ):
+            logger.warning(
+                f"Integrated gapfilling solution for media {solution['media'].id} "
+                f"and target {solution['target']} gives objective "
+                f"{solution['growth']}, below the minimum {solution['minobjective']}"
+            )
         # Adding the gapfilling solution data to the model, which is needed for saving the model in KBase
         self.mdlutl.add_gapfilling(solution)
         # Testing which gapfilled reactions are needed to produce each reactant in the objective function
