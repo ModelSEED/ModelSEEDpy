@@ -99,6 +99,49 @@ class MSModelUtil:
         else:
             return None
 
+    @staticmethod
+    def build_from_kbase_json_file(filename, kbaseapi):
+        """
+        Builds an MSModelUtil object from a KBase JSON file.
+
+        Args:
+            filename (str): The path to the KBase JSON file.
+            kbaseapi (KBaseAPI): An instance of the KBase API.
+
+        Returns:
+            An MSModelUtil object representing the contents of the KBase JSON file.
+        """
+        factory = kbaseapi.KBaseObjectFactory()
+        model = factory.build_object_from_file(filename, "KBaseFBA.FBAModel")
+        return MSModelUtil(model)
+
+    @staticmethod
+    def from_cobrapy(filename):
+        """
+        Loads a cobrapy model from a file.
+
+        Parameters
+        ----------
+        filename: str
+            The name of the file to load the model from.
+
+        Returns
+        -------
+        MSModelUtil
+            An MSModelUtil object containing the loaded model.
+        """
+        if filename[-5:].lower() == ".json":
+            model = cobra.io.load_json_model(filename)
+        elif filename[-4:].lower() == ".xml":
+            # Resetting the logging level in cobrapy to avoid excess output
+            logging.getLogger("cobra.io.sbml").setLevel(logging.ERROR)
+            model = cobra.io.read_sbml_model(filename)
+        else:
+            raise ValueError(
+                f"Cannot tell the format of {filename}: expected a .json or .xml file"
+            )
+        return MSModelUtil(model)
+
     def __init__(self, model):
         self.model = model
         self.pkgmgr = MSPackageManager.get_pkg_mgr(model)
@@ -111,6 +154,9 @@ class MSModelUtil:
         self.reaction_scores = None
         self.score = None
         self.integrated_gapfillings = []
+        self.atp_tests = None
+        self.reliability_scores = None
+        self._base_reliability_scores = None
         self.attributes = {}
         if hasattr(self.model, "computed_attributes"):
             if self.model.computed_attributes:
@@ -133,6 +179,160 @@ class MSModelUtil:
         with open(lpfilename, "w") as out:
             out.write(str(self.model.solver))
 
+    def save_model(self, filename, format="json"):
+        """
+        Saves the associated cobrapy model to a json file
+
+        Parameters
+        ----------
+        filename: name of the file the model should be saved to
+        """
+        if format == "json":
+            cobra.io.save_json_model(self.model, filename)
+        elif format == "xml":
+            cobra.io.write_sbml_model(self.model, filename)
+        else:
+            raise ValueError(f"Unknown model format {format}: expected json or xml")
+
+    def print_solutions(self, solution_hash, filename="reaction_solutions.csv"):
+        records = []
+        for rxn in self.model.reactions:
+            record = {
+                "id": rxn.id,
+                "name": rxn.name,
+                "equation": rxn.build_reaction_string(use_metabolite_names=True),
+            }
+            records.append(record)
+            for key in solution_hash:
+                record[key] = solution_hash[key].fluxes[rxn.id]
+        df = pd.DataFrame.from_records(records)
+        df.to_csv(filename)
+
+    def set_media(self, media):
+        """
+        Sets the media of the model from a media object or dictionary
+
+        Parameters
+        ----------
+        media: MSMedia object | dict : media object or dictionary with media formulation
+        """
+        if isinstance(media, dict):
+            from modelseedpy.core.msmedia import MSMedia
+
+            media = MSMedia.from_dict(media)
+        self.pkgmgr.getpkg("KBaseMediaPkg").build_package(media)
+
+    def get_atputl(
+        self,
+        atp_media_filename=None,
+        core_template=None,
+        gapfilling_delta=0,
+        max_gapfilling=0,
+        forced_media=[],
+        remake_atputil=False,
+    ):
+        """
+        Returns and creates, if needed, an atp correction object for the model
+
+        Parameters
+        ----------
+        core_template (optional) : MSTemplate object with core reactions
+        atp_media_filename (optional) : string to tsv file with ATP media formulations
+        gapfilling_delta (optional) : maximum difference in gapfilling to accept ATP condition
+        max_gapfilling (optional) : maximum gapfilling allowable to accept an ATP growth condition
+        forced_media (optional) : list of media in which model MUST make ATP
+
+        Returns
+        -------
+        MSATPCorrection : Object for ATP correction
+
+        Raises
+        ------
+        """
+        if not self.atputl or remake_atputil:
+            from modelseedpy.core.msatpcorrection import MSATPCorrection
+
+            self.atputl = MSATPCorrection(
+                self,
+                core_template,
+                [],
+                load_default_medias=True,
+                max_gapfilling=max_gapfilling,
+                gapfilling_delta=gapfilling_delta,
+                forced_media=forced_media,
+                default_media_path=atp_media_filename,
+            )
+        return self.atputl
+
+    def get_atp_tests(
+        self,
+        core_template=None,
+        atp_media_filename=None,
+        recompute=False,
+        remake_atputil=False,
+    ):
+        """
+        Attempts to get ATP tests from attributes and failing that compute denovo using MSATPCorrection
+
+        Parameters
+        ----------
+        core_template (optional) : MSTemplate object with core reactions
+        atp_media_filename (optional) : string to tsv file with ATP media formulations
+
+        Returns
+        -------
+        list<{"media":obj media,"is_max_threshold":bool,"threshold":float,"objective":string}>
+            List of test specifications
+
+        Raises
+        ------
+        """
+        # Creating MSATPCorrection object which we need regardless
+        atpcorrection = self.get_atputl(
+            core_template=core_template,
+            atp_media_filename=atp_media_filename,
+            remake_atputil=remake_atputil,
+        )
+        # Returning cached tests if available
+        if self.atp_tests and not recompute:
+            return self.atp_tests
+        # Attempting to pull ATP tests from attributes
+        if not recompute:
+            logger.debug("Getting tests from attributes")
+            atp_analysis = self.get_attributes("ATP_analysis", None)
+            if atp_analysis:
+                if "tests" in atp_analysis:
+                    self.atp_tests = []
+                    for item in atp_analysis["tests"]:
+                        if item in atpcorrection.media_hash:
+                            self.atp_tests.append(
+                                {
+                                    "media": atpcorrection.media_hash[item],
+                                    "is_max_threshold": True,
+                                    "threshold": atp_analysis["tests"][item][
+                                        "threshold"
+                                    ],
+                                    "objective": atp_analysis["tests"][item][
+                                        "objective"
+                                    ],
+                                }
+                            )
+                    return self.atp_tests
+                else:
+                    logger.warning(
+                        "tests attribute missing in ATP analysis. Must recalculate ATP tests!"
+                    )
+            else:
+                logger.warning(
+                    "ATP analysis attributes missing. Must recalculate ATP tests!"
+                )
+        # If recompute called for or if attributes are missing, recompute tests
+        if not core_template:
+            logger.warning("Cannot recompute ATP tests without a core template!")
+            return None
+        self.atp_tests = atpcorrection.build_tests()
+        return self.atp_tests
+
     def build_metabolite_hash(self):
         self.metabolite_hash = {}
         self.search_metabolite_hash = {}
@@ -140,7 +340,7 @@ class MSModelUtil:
             self.add_name_to_metabolite_hash(met.id, met)
             self.add_name_to_metabolite_hash(met.name, met)
             for anno in met.annotation:
-                if isinstance(met.annotation[anno], list):
+                if isinstance(met.annotation[anno], (list, set)):
                     for item in met.annotation[anno]:
                         self.add_name_to_metabolite_hash(item, met)
                 else:
@@ -149,11 +349,13 @@ class MSModelUtil:
     def add_name_to_metabolite_hash(self, name, met):
         if name not in self.metabolite_hash:
             self.metabolite_hash[name] = []
-        self.metabolite_hash[name].append(met)
+        if met not in self.metabolite_hash[name]:
+            self.metabolite_hash[name].append(met)
         sname = MSModelUtil.search_name(name)
         if sname not in self.search_metabolite_hash:
             self.search_metabolite_hash[sname] = []
-        self.search_metabolite_hash[sname].append(met)
+        if met not in self.search_metabolite_hash[sname]:
+            self.search_metabolite_hash[sname].append(met)
 
     def find_met(self, name, compartment=None):
         if self.metabolite_hash == None:
@@ -165,7 +367,7 @@ class MSModelUtil:
                 array = met.id.split("_")
                 if array[1] == compartment or met.compartment == compartment:
                     return [met]
-            return None
+            return []
         sname = MSModelUtil.search_name(name)
         if sname in self.search_metabolite_hash:
             if not compartment:
@@ -174,7 +376,7 @@ class MSModelUtil:
                 array = met.id.split("_")
                 if array[1] == compartment or met.compartment == compartment:
                     return [met]
-            return None
+            return []
         logger.info(name + " not found in model!")
         return []
 
@@ -336,11 +538,247 @@ class MSModelUtil:
                     )
                 metabolites_to_add[cobramet] = stoich
             cobra_reaction.add_metabolites(metabolites_to_add)
-            cobra_reaction.reaction
-            print(cobra_reaction.id)
-        print(len(output))
         self.model.add_reactions(output)
         return output
+
+    def add_transport_and_exchange_for_metabolite(
+        self, met, direction="=", prefix="trans", override=False
+    ):
+        # If met is a string, attempt to find the associated metabolite
+        if isinstance(met, str):
+            mets = self.find_met(met)
+            if len(mets) == 0:
+                logger.critical("Metabolite " + met + " not found in model")
+                return None
+            met = mets[0]
+        # Breaking down the ID to see the compartment and index - ID must take form <base id>_<compartment><index>
+        output = MSModelUtil.parse_id(met)
+        if not output:
+            logger.critical(
+                "Transport metabolite ID " + met.id + " not in proper format"
+            )
+            return None
+        (baseid, compartment, index) = output
+        # Checking if exchange already exists
+        if baseid + "_e0" in self.model.metabolites and not override:
+            logger.critical(
+                "Transport reaction appears to already exist for "
+                + met.id
+                + ". Override if transport still desired."
+            )
+            return None
+        elif baseid + "_e0" not in self.model.metabolites:
+            exmet = Metabolite(
+                baseid + "_e0",
+                name=met.name + "_e0",
+                compartment="e0",
+                charge=met.charge,
+                formula=met.formula,
+            )
+            self.model.add_metabolites([exmet])
+        else:
+            exmet = self.model.metabolites.get_by_id(baseid + "_e0")
+        # Checking charge so transport will be charge balanced
+        hmet = None
+        exhmet = None
+        charge = met.charge or 0
+        if charge != 0:
+            # Finding H+ compound in model:
+            output = self.find_met("cpd00067", compartment + str(index))
+            if len(output) > 0:
+                hmet = output[0]
+            output = self.find_met("cpd00067", "e0")
+            if len(output) > 0:
+                exhmet = output[0]
+            if not hmet or not exhmet:
+                logger.warning("No H+ metabolite found in model")
+        stoich = {met: -1, exmet: 1}
+        if charge != 0 and hmet and exhmet:
+            stoich[hmet] = charge
+            stoich[exhmet] = -1 * charge
+        transport = Reaction(prefix + met.id)
+        transport.name = "Charge-neutral transport for " + met.name
+        transport.add_metabolites(stoich)
+        transport.annotation["sbo"] = "SBO:0000185"
+        transport.upper_bound = 0
+        transport.lower_bound = 0
+        if direction == ">" or direction == "=":
+            transport.upper_bound = 1000
+        if direction == "<" or direction == "=":
+            transport.lower_bound = -1000
+        self.model.add_reactions([transport])
+        self.add_exchanges_for_metabolites([exmet], 0, 1000)
+        return transport
+
+    def set_objective_from_phenotype(
+        self, phenotype, missing_transporters=None, create_missing_compounds=False
+    ):
+        if missing_transporters is None:
+            missing_transporters = []
+        if phenotype.type == "growth":
+            if "bio1" in self.model.reactions:
+                self.model.objective = "bio1"
+            else:
+                logger.critical(
+                    phenotype.id
+                    + ": growth phenotype but could not find biomass reaction!"
+                )
+                return None
+        if phenotype.type == "uptake" or phenotype.type == "excretion":
+            uptake = excretion = 0
+            if phenotype.type == "uptake":
+                uptake = 1000
+            else:
+                excretion = 1000
+            if len(phenotype.additional_compounds) == 0:
+                logger.critical(
+                    phenotype.id
+                    + ": can't set uptake or excretion objective without additional compounds specified!"
+                )
+                return None
+            first = True
+            for cpd in phenotype.additional_compounds:
+                exid = "EX_" + cpd + "_e0"
+                if exid not in self.model.reactions:
+                    exid = "EX_" + cpd + "_c0"
+                    if exid not in self.model.reactions:
+                        exmets = self.find_met(cpd, "c0")
+                        if len(exmets) == 0:
+                            if create_missing_compounds:
+                                exmets = [
+                                    Metabolite(
+                                        cpd + "_c0", name=cpd + "_c0", compartment="c0"
+                                    )
+                                ]
+                                self.model.add_metabolites(exmets)
+                            else:
+                                logger.warning(
+                                    phenotype.id
+                                    + ": could not find metabolite for "
+                                    + cpd
+                                )
+                                return None
+                        self.add_exchanges_for_metabolites(
+                            exmets, uptake=uptake, excretion=excretion
+                        )
+                        missing_transporters.append(cpd)
+                if first:
+                    self.model.objective = exid
+                    first = False
+                else:
+                    self.model.objective += exid
+            if phenotype.type == "excretion":
+                for reaction in self.model.reactions:
+                    if reaction.objective_coefficient != 0:
+                        reaction.objective_coefficient = (
+                            -1 * reaction.objective_coefficient
+                        )
+        self.model.objective.direction = "max"
+        return str(self.model.objective)
+
+    def assign_reliability_scores_to_reactions(self, active_reaction_sets=None):
+        """Assigns a reliability score to every model reaction which indicates how likely the reaction is to be accurate and to take place
+
+        Returns
+        -------
+        { reaction ID<string> : { reaction direction<string> : score<float> }  }
+        """
+        active_rxn_dictionary = {}
+        for item in active_reaction_sets or []:
+            for array in item:
+                if array[0] not in active_rxn_dictionary:
+                    active_rxn_dictionary[array[0]] = {}
+                if array[1] not in active_rxn_dictionary[array[0]]:
+                    active_rxn_dictionary[array[0]][array[1]] = 0
+                active_rxn_dictionary[array[0]][array[1]] += 1
+        # The base scores depend only on the model and the biochemistry, so they are
+        # computed once; the active-set multipliers are applied fresh on every call
+        if self._base_reliability_scores is None:
+            self._base_reliability_scores = {}
+            biochem = ModelSEEDBiochem.get()
+            for reaction in self.model.reactions:
+                # Pulling model reaction related data
+                transported_charge = 0
+                for met in reaction.metabolites:
+                    coef = reaction.metabolites[met]
+                    if met.id.split("_")[-1][0:1] == "e":
+                        transported_charge += coef * (met.charge or 0)
+                # Pulling ModelSEED Biochemistry related data
+                msid = MSModelUtil.reaction_msid(reaction)
+                if msid and msid != "rxn00000" and msid in biochem.reactions:
+                    # Penalizing for net transport of ions in the wrong direction
+                    forwardscore = 0
+                    reversescore = 0
+                    if transported_charge > 0:
+                        forwardscore += 50 * transported_charge
+                    if transported_charge < 0:
+                        reversescore += -50 * transported_charge
+                    basescore = 0
+                    msrxn = biochem.reactions.get_by_id(msid)
+                    # Penalizing for mass imbalance
+                    if msrxn.status[0:2] == "MI":
+                        basescore = 1000
+                    # Penalizing for charge imbalance
+                    if msrxn.status[0:2] == "CI":
+                        basescore = 800
+                    # Penalizing if no pathways TODO - cannot use this with ModelSEEDDatabase instead of ModelSEEDBiochem
+                    # if msrxn["pathways"] == None:
+                    #    basescore = 50
+                    # Penalizing if there is no deltaG
+                    if msrxn.delta_g == 10000000 or msrxn.delta_g == None:
+                        basescore = 200
+                    else:
+                        # Penalizing in the direction of infeasiblility
+                        if msrxn.delta_g <= -5:
+                            reversescore += 20
+                        if msrxn.delta_g <= -10:
+                            reversescore += 20
+                        if msrxn.delta_g >= 5:
+                            forwardscore += 20
+                        if msrxn.delta_g >= 10:
+                            forwardscore += 20
+                    # Penalizing reactions in direction of production of ATP
+                    for cpd in msrxn.metabolites:
+                        if cpd.id == "cpd00002":
+                            if msrxn.metabolites[cpd] < 0:
+                                reversescore += 100
+                            elif msrxn.metabolites[cpd] > 0:
+                                forwardscore += 100
+                        if cpd.inchi_key == None:
+                            basescore += 40
+                        if cpd.formula == None:
+                            basescore += 60
+                        if cpd.delta_g == 10000000 or cpd.delta_g == None:
+                            basescore += 20
+                    self._base_reliability_scores[reaction.id] = {}
+                    self._base_reliability_scores[reaction.id][">"] = (
+                        basescore + forwardscore
+                    )
+                    self._base_reliability_scores[reaction.id]["<"] = (
+                        basescore + reversescore
+                    )
+                elif (
+                    reaction.id[0:3] == "EX_"
+                    or reaction.id[0:3] == "SK_"
+                    or reaction.id[0:3] == "DM_"
+                    or reaction.id[0:3] == "bio"
+                ):
+                    self._base_reliability_scores[reaction.id] = {}
+                    self._base_reliability_scores[reaction.id][">"] = -10
+                    self._base_reliability_scores[reaction.id]["<"] = -10
+                else:
+                    self._base_reliability_scores[reaction.id] = {}
+                    self._base_reliability_scores[reaction.id][">"] = 1000
+                    self._base_reliability_scores[reaction.id]["<"] = 1000
+        # Each direction's score is multiplied by 1 + 0.1 per active reaction set using it
+        self.reliability_scores = {}
+        for rxn_id, base in self._base_reliability_scores.items():
+            counts = active_rxn_dictionary.get(rxn_id, {})
+            self.reliability_scores[rxn_id] = {
+                ">": base[">"] * (1 + 0.1 * counts.get(">", 0)),
+                "<": base["<"] * (1 + 0.1 * counts.get("<", 0)),
+            }
+        return self.reliability_scores
 
     #################################################################################
     # Functions related to utility functions
@@ -538,6 +976,27 @@ class MSModelUtil:
         Raises
         ------
         """
+
+    def convert_solution_to_list(self, solution):
+        """Converting solution to list format, which is easier to work with
+        Parameters
+        ----------
+        solution : dict
+            Specifies the reactions to be added to the model to implement the gapfilling solution
+        """
+        output = []
+        for label in ["new", "reversed"]:
+            for rxn_id in solution[label]:
+                output.append([rxn_id, solution[label][rxn_id], label])
+        return output
+
+    def find_item_in_solution(self, input_list, input, ignore_dir=False):
+        for item in input_list:
+            if input[0] == item[0] and input[1] == item[1]:
+                return True
+            elif ignore_dir and input[0] == item[0]:
+                return True
+        return False
 
     def test_solution(self, solution, keep_changes=False):
         unneeded = []
@@ -885,6 +1344,23 @@ class MSModelUtil:
         for item in new_filter:
             filtered_list.append(item)
         return filtered_list
+
+    def check_if_solution_exists(self, reaction_list, condition, model):
+        original_bound = []
+        for i, item in enumerate(reaction_list):
+            if item[1] == ">":
+                original_bound.append(item[0].upper_bound)
+                item[0].upper_bound = 0
+            else:
+                original_bound.append(item[0].lower_bound)
+                item[0].lower_bound = 0
+        result = self.test_single_condition(condition, model=model)
+        for i, item in enumerate(reaction_list):
+            if item[1] == ">":
+                item[0].upper_bound = original_bound[i]
+            else:
+                item[0].lower_bound = original_bound[i]
+        return result
 
     def reaction_expansion_test(
         self,
