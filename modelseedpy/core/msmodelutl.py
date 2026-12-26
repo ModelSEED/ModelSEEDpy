@@ -408,6 +408,7 @@ class MSModelUtil:
         self.test_objective = None
         self.reaction_scores = None
         self.score = None
+        self.breaking_item = None
         self.integrated_gapfillings = []
         self.atp_tests = None
         self.reliability_scores = None
@@ -947,8 +948,11 @@ class MSModelUtil:
                     active_rxn_dictionary[array[0]][array[1]] = 0
                 active_rxn_dictionary[array[0]][array[1]] += 1
         # The base scores depend only on the model and the biochemistry, so they are
-        # computed once; the active-set multipliers are applied fresh on every call
-        if self._base_reliability_scores is None:
+        # computed once unless the model gains reactions; the active-set multipliers are
+        # applied fresh on every call
+        if self._base_reliability_scores is None or any(
+            rxn.id not in self._base_reliability_scores for rxn in self.model.reactions
+        ):
             self._base_reliability_scores = {}
             biochem = ModelSEEDBiochem.get()
             for reaction in self.model.reactions:
@@ -1239,25 +1243,6 @@ class MSModelUtil:
     #################################################################################
     # Functions related to gapfilling of models
     #################################################################################
-    """Tests if every reaction in a given gapfilling solution is actually needed for growth
-        Optionally can remove unneeded reactions from the model AND the solution object.
-        Note, this code assumes the gapfilling solution is already integrated.
-
-        Parameters
-        ----------
-        {"new":{string reaction_id: string direction},"reversed":{string reaction_id: string direction}} - solution
-            Data for gapfilling solution to be tested
-        bool - keep_changes
-            Set this bool to True to remove the unneeded reactions from the solution and model
-        Returns
-        -------
-        list<tuple<string - reaction id, string direction>>
-            List of unneeded reactions
-
-        Raises
-        ------
-        """
-
     def convert_solution_to_list(self, solution):
         """Converting solution to list format, which is easier to work with
         Parameters
@@ -1279,57 +1264,156 @@ class MSModelUtil:
                 return True
         return False
 
-    def test_solution(self, solution, keep_changes=False):
+    def test_solution(
+        self,
+        solution,
+        targets=None,
+        medias=None,
+        thresholds=None,
+        remove_unneeded_reactions=False,
+        do_not_remove_list=None,
+        keep_changes=None,
+    ):
+        """Tests if every reaction in a gapfilling solution is needed to reach the target objective
+        in at least one condition. This code assumes the solution is already integrated.
+
+        A condition is one target, media and threshold, taken from the same position of the three
+        lists. Without targets the condition is read from the solution itself, and the call is
+        test_solution(solution, keep_changes=False).
+
+        Parameters
+        ----------
+        solution : {"new":{string reaction_id: string direction},"reversed":{string reaction_id: string direction}}
+                   or list<[string reaction_id, string direction, string "new"|"reversed"]>
+            Gapfilling solution to be tested
+        targets : list<string>
+            Objective reaction of each condition
+        medias : list<MSMedia>
+            Media of each condition
+        thresholds : list<float>, default 0.1 for every condition
+            Minimum objective of each condition
+        remove_unneeded_reactions : bool
+            Close the unneeded directions in the model, and delete the reactions left with no
+            direction open. By default the model is returned as it was.
+        do_not_remove_list : list<[string reaction_id, string direction]>
+            Directions that are never closed, whether or not they are needed
+        keep_changes : bool
+            Only without targets: also delete the unneeded reactions from the solution, and leave
+            the condition's media and target applied to the model
+
+        Returns
+        -------
+        list<[string reaction_id, string direction, string "new"|"reversed"]>
+            List of unneeded reactions
+        """
+        if isinstance(targets, bool):  # test_solution(solution, True)
+            targets, keep_changes = None, targets
+        own_condition = targets is None
+        if own_condition:
+            targets = [solution["target"]]
+            medias = [solution["media"]]
+            thresholds = [solution["minobjective"]]
+            remove_unneeded_reactions = bool(keep_changes)
+        if thresholds is None:
+            thresholds = [0.1] * len(targets)
+        items = solution
+        if isinstance(solution, dict):
+            items = self.convert_solution_to_list(solution)
+
+        mediapkg = self.pkgmgr.getpkg("KBaseMediaPkg")
+        current_objective = self.model.objective
+        current_media = mediapkg.current_media
+        # Building a media rewrites the bounds of every exchange
+        exchange_bounds = {rxn: rxn.bounds for rxn in self.exchange_list()}
+        original_bounds = {}
         unneeded = []
-        removed_rxns = []
-        tempmodel = self.model
-        if not keep_changes:
-            tempmodel = cobra.io.json.from_json(cobra.io.json.to_json(self.model))
-        tempmodel.objective = solution["target"]
-        pkgmgr = MSPackageManager.get_pkg_mgr(tempmodel)
-        # The media must be applied before any knockout below, because building
-        # the media resets exchange bounds and would undo a knocked-out exchange
-        pkgmgr.getpkg("KBaseMediaPkg").build_package(solution["media"])
-        objective = tempmodel.slim_optimize()
-        logger.debug("Starting objective:" + str(objective))
-        types = ["new", "reversed"]
-        for key in types:
-            for rxn_id in solution[key]:
-                rxnobj = tempmodel.reactions.get_by_id(rxn_id)
-                original_bounds = rxnobj.bounds
-                # Knocking out the gapfilled direction entirely, including a
-                # lower (upper) bound that forces flux in that direction
-                if solution[key][rxn_id] == ">":
-                    rxnobj.bounds = (min(rxnobj.lower_bound, 0), 0)
-                else:
-                    rxnobj.bounds = (0, max(rxnobj.upper_bound, 0))
-                objective = tempmodel.slim_optimize()
-                if math.isnan(objective) or objective < solution["minobjective"]:
-                    logger.info(
-                        rxn_id
-                        + solution[key][rxn_id]
-                        + " needed:"
-                        + str(objective)
-                        + " with min obj:"
-                        + str(solution["minobjective"])
+
+        def knock_out(item):
+            # Closes the gapfilled direction entirely, including a lower (upper) bound
+            # that forces flux in that direction
+            rxnobj = self.model.reactions.get_by_id(item[0])
+            if item[1] == ">":
+                rxnobj.bounds = (min(rxnobj.lower_bound, 0), 0)
+            else:
+                rxnobj.bounds = (0, max(rxnobj.upper_bound, 0))
+            return rxnobj
+
+        def apply_condition(i):
+            mediapkg.build_package(medias[i])
+            self.model.objective = targets[i]
+            # The media has just reopened any exchange that was knocked out
+            for item in unneeded:
+                knock_out(item)
+
+        apply_condition(0)
+        closed = set()
+        for item in items:
+            rxnobj = self.model.reactions.get_by_id(item[0])
+            bounds = rxnobj.bounds
+            original_bounds.setdefault(rxnobj, bounds)
+            needed = False
+            always_closed = True
+            for i in range(len(targets)):
+                if len(targets) > 1:
+                    apply_condition(i)
+                knock_out(item)
+                always_closed = always_closed and rxnobj.bounds == (0, 0)
+                objective = self.model.slim_optimize()
+                # An infeasible knockout gives NaN, which compares False with everything
+                if math.isnan(objective) or objective < thresholds[i]:
+                    logger.debug(
+                        f"{item[0]}{item[1]} needed for {targets[i]} in {getattr(medias[i], 'id', None)}: "
+                        f"{objective} with min obj {thresholds[i]}"
                     )
-                    rxnobj.bounds = original_bounds
-                else:
-                    # Leaving the direction knocked out so later reactions are
-                    # tested for combinatorial effects. The reaction is only
-                    # deleted if no flux is left in either direction: an unneeded
-                    # reversal or an exchange the media opens the other way must
-                    # stay in the model
-                    if rxnobj.lower_bound == 0 and rxnobj.upper_bound == 0:
-                        removed_rxns.append(rxnobj)
-                    unneeded.append([rxn_id, solution[key][rxn_id], key])
-                    logger.info(
-                        rxn_id + solution[key][rxn_id] + " not needed:" + str(objective)
-                    )
-        if keep_changes:
-            tempmodel.remove_reactions(removed_rxns)
-            for items in unneeded:
-                del solution[items[2]][items[0]]
+                    needed = True
+                    rxnobj.bounds = bounds
+                    break
+            if not needed:
+                # The direction stays knocked out so that later reactions are tested for
+                # combinatorial effects
+                knock_out(item)
+                unneeded.append(list(item[0:3]))
+                if always_closed:
+                    closed.add(rxnobj)
+                logger.debug(f"{item[0]}{item[1]} not needed")
+
+        # Restoring the model: first the media, because it sets exchange bounds
+        if not (own_condition and keep_changes):
+            if current_media:
+                mediapkg.build_package(current_media)
+            else:
+                mediapkg.current_media = None
+                for rxnobj, bounds in exchange_bounds.items():
+                    rxnobj.bounds = bounds
+            self.model.objective = current_objective
+        do_not_remove_list = do_not_remove_list or []
+        removed = [
+            item
+            for item in unneeded
+            if remove_unneeded_reactions
+            and not self.find_item_in_solution(do_not_remove_list, item)
+        ]
+        exchanges = set(exchange_bounds)
+        for rxnobj, bounds in original_bounds.items():
+            if rxnobj not in exchanges:
+                rxnobj.bounds = bounds
+        for item in removed:
+            knock_out(item)
+        # A reaction is only deleted if no flux is left in either direction: an unneeded
+        # reversal, or an exchange a media opens the other way, must stay in the model
+        deleted = {
+            self.model.reactions.get_by_id(item[0])
+            for item in removed
+            if not self.find_item_in_solution(do_not_remove_list, item, ignore_dir=True)
+        }
+        deleted = [
+            rxnobj for rxnobj in deleted if rxnobj in closed and rxnobj.bounds == (0, 0)
+        ]
+        if deleted:
+            self.model.remove_reactions(deleted)
+        if own_condition and keep_changes:
+            for item in unneeded:
+                del solution[item[2]][item[0]]
         return unneeded
 
     def add_gapfilling(self, solution):
@@ -1416,10 +1500,8 @@ class MSModelUtil:
         else:
             pkgmgr = MSPackageManager.get_pkg_mgr(model)
         model.objective = condition["objective"]
-        if condition["is_max_threshold"]:
-            model.objective.direction = "max"
-        else:
-            model.objective.direction = "min"
+        # Both kinds of threshold are tests on the highest objective the model can reach
+        model.objective.direction = "max"
         pkgmgr.getpkg("KBaseMediaPkg").build_package(condition["media"])
 
     def test_single_condition(self, condition, apply_condition=True, model=None):
@@ -1445,7 +1527,6 @@ class MSModelUtil:
         if model is None:
             model = self.model
         if apply_condition:
-            print("applying - bad")
             self.apply_test_condition(condition, model)
         new_objective = model.slim_optimize()
         value = new_objective
@@ -1503,13 +1584,49 @@ class MSModelUtil:
                 return False
         return True
 
-    def linear_expansion_test(self, reaction_list, condition, currmodel):
+    def _knock_out_failed_item(self, item, condition, currmodel, positive_growth):
+        """Closes the direction of an expansion test item that fails a condition
+
+        If the model then fails one of the positive growth conditions, the direction is opened
+        again and the item is saved as self.breaking_item, which ends the expansion test.
+
+        Returns
+        -------
+        boolean
+            True if the direction was closed, False if growth depends on it
+        """
+        score = self.score
+        rxn, direction = item[0], item[1]
+        attribute = "upper_bound" if direction == ">" else "lower_bound"
+        original_bound = getattr(rxn, attribute)
+        setattr(rxn, attribute, 0)
+        if positive_growth:
+            grows = all(
+                self.test_single_condition(growth, True, currmodel)
+                for growth in positive_growth
+            )
+            # Returning to the condition being tested
+            self.apply_test_condition(condition, currmodel)
+            if not grows:
+                logger.debug(f"Growth depends on failing item: {rxn.id}{direction}")
+                setattr(rxn, attribute, original_bound)
+                self.breaking_item = item
+                return False
+        item.append(original_bound)
+        item.append(score)
+        return True
+
+    def linear_expansion_test(
+        self, reaction_list, condition, currmodel, positive_growth=None
+    ):
         """Tests addition of reactions one at a time
 
         Parameters
         ----------
         reaction_list : list<[obj reaction,{>|>}]>
             List of reactions and directions to test for addition in the model (should already be in model)
+        positive_growth : list<dict>
+            Conditions that must still pass once a reaction is filtered
 
         Returns
         -------
@@ -1533,30 +1650,24 @@ class MSModelUtil:
                 original_bound.append(item[0].lower_bound)
                 item[0].lower_bound = 0
         # Now restore reactions one at a time
-        count = 0
-        for item in reaction_list:
+        for count, item in enumerate(reaction_list):
             if item[1] == ">":
                 item[0].upper_bound = original_bound[count]
-                if not self.test_single_condition(condition, False, currmodel):
-                    # logger.debug(item[0].id+":"+item[1])
-                    item[0].upper_bound = 0
-                    if item not in filtered_list:
-                        item.append(original_bound[count])
-                        item.append(self.score)
-                        filtered_list.append(item)
             else:
                 item[0].lower_bound = original_bound[count]
-                if not self.test_single_condition(condition, False, currmodel):
-                    # logger.debug(item[0].id+":"+item[1])
-                    item[0].lower_bound = 0
-                    if item not in filtered_list:
-                        item.append(original_bound[count])
-                        item.append(self.score)
-                        filtered_list.append(item)
-            count += 1
+            # Once a breaking item is found the remaining reactions are only restored
+            if self.breaking_item is None and not self.test_single_condition(
+                condition, False, currmodel
+            ):
+                if self._knock_out_failed_item(
+                    item, condition, currmodel, positive_growth
+                ):
+                    filtered_list.append(item)
         return filtered_list
 
-    def binary_expansion_test(self, reaction_list, condition, currmodel, depth=0):
+    def binary_expansion_test(
+        self, reaction_list, condition, currmodel, depth=0, positive_growth=None
+    ):
         """Conducts a binary search for bad reaction combinations
         Parameters
         ----------
@@ -1564,6 +1675,8 @@ class MSModelUtil:
             List of reactions and directions to test for addition in the model (should already be in model)
         condition_list : list<dict>
             Specifies set of conditions to be tested with media, objective, is_max_threshold, threshold.
+        positive_growth : list<dict>
+            Conditions that must still pass once a reaction is filtered
 
         Returns
         -------
@@ -1580,14 +1693,10 @@ class MSModelUtil:
             return []
         # Check if input list contains only one reaction:
         if len(reaction_list) == 1:
-            if reaction_list[0][1] == ">":
-                reaction_list[0].append(reaction_list[0][0].upper_bound)
-                reaction_list[0][0].upper_bound = 0
-            else:
-                reaction_list[0].append(reaction_list[0][0].lower_bound)
-                reaction_list[0][0].lower_bound = 0
-            reaction_list[0].append(self.score)
-            filtered_list.append(reaction_list[0])
+            if self._knock_out_failed_item(
+                reaction_list[0], condition, currmodel, positive_growth
+            ):
+                filtered_list.append(reaction_list[0])
             return filtered_list
         # Break reaction list into two
         original_bound = []
@@ -1608,7 +1717,7 @@ class MSModelUtil:
                     item[0].lower_bound = 0
         # Submitting first half of reactions for testing
         new_filter = self.binary_expansion_test(
-            sub_lists[0], condition, currmodel, newdepth
+            sub_lists[0], condition, currmodel, newdepth, positive_growth
         )
         for item in new_filter:
             filtered_list.append(item)
@@ -1619,8 +1728,10 @@ class MSModelUtil:
                     item[0].upper_bound = original_bound[i]
                 else:
                     item[0].lower_bound = original_bound[i]
+        if self.breaking_item is not None:
+            return filtered_list
         new_filter = self.binary_expansion_test(
-            sub_lists[1], condition, currmodel, newdepth
+            sub_lists[1], condition, currmodel, newdepth, positive_growth
         )
         for item in new_filter:
             filtered_list.append(item)
@@ -1649,6 +1760,9 @@ class MSModelUtil:
         condition_list,
         binary_search=True,
         attribute_label="gf_filter",
+        positive_growth=None,
+        resort_by_score=True,
+        active_reaction_sets=None,
     ):
         """Adds reactions in reaction list one by one and appplies tests, filtering reactions that fail
 
@@ -1658,38 +1772,92 @@ class MSModelUtil:
             List of reactions and directions to test for addition in the model (should already be in model)
         condition_list : list<dict>
             Specifies set of conditions to be tested with media, objective, is_max_threshold, threshold.
+        binary_search : bool
+            Bisect the reaction list rather than testing its reactions one at a time
+        attribute_label : string
+            Model attribute the filtered reactions are saved in
+        positive_growth : list<dict>
+            Conditions that must still pass once a reaction is filtered. A reaction these conditions
+            depend on is kept, and the search is repeated without it.
+        resort_by_score : bool
+            Test the reactions in order of assign_reliability_scores_to_reactions, so that of the
+            reactions that fail a test together the least reliable one is filtered. Needs the
+            ModelSEED database; without it the reactions are tested in the order given.
+        active_reaction_sets : list<list<[string reaction_id, string direction]>>
+            Passed to assign_reliability_scores_to_reactions
 
         Returns
         -------
         list<[obj reaction,{>|>}]>
-            List of reactions and directions filtered because they fail tests when in the model
+            List of reactions and directions filtered because they fail tests when in the model, or
+            None if a condition fails even with every reaction in the list blocked
 
         Raises
         ------
         """
         logger.debug(f"Expansion started! Binary = {binary_search}")
         filtered_list = []
+        if resort_by_score:
+            try:
+                scores = self.assign_reliability_scores_to_reactions(
+                    active_reaction_sets=active_reaction_sets
+                )
+                reaction_list = sorted(
+                    reaction_list, key=lambda item: scores[item[0].id][item[1]]
+                )
+            except OSError as e:
+                logger.warning(
+                    f"ModelSEED database not found, so reactions are tested in the order given: {e}"
+                )
         for condition in condition_list:
             logger.debug(f"testing condition {condition}")
             currmodel = self.model
             tic = time.perf_counter()
             new_filtered = []
             with currmodel:
-                self.apply_test_condition(condition)
+                if not self.check_if_solution_exists(
+                    reaction_list, condition, currmodel
+                ):
+                    logger.debug(
+                        f"No solution passes the tests for condition {condition['media'].id}"
+                    )
+                    return None
+                search = self.linear_expansion_test
                 if binary_search:
-                    new_filtered = self.binary_expansion_test(
-                        reaction_list, condition, currmodel
+                    search = self.binary_expansion_test
+                candidates = reaction_list
+                done = False
+                while not done:
+                    self.breaking_item = None
+                    new_filtered.extend(
+                        search(
+                            candidates,
+                            condition,
+                            currmodel,
+                            positive_growth=positive_growth,
+                        )
                     )
-                    for item in new_filtered:
-                        if item not in filtered_list:
-                            filtered_list.append(item)
-                else:
-                    new_filtered = self.linear_expansion_test(
-                        reaction_list, condition, currmodel
-                    )
-                    for item in new_filtered:
-                        if item not in filtered_list:
-                            filtered_list.append(item)
+                    done = self.breaking_item is None
+                    if not done:
+                        # Growth depends on this item, so it is kept and the search is
+                        # repeated for another way to pass the condition
+                        candidates = [
+                            item
+                            for item in candidates
+                            if item is not self.breaking_item
+                            and not any(item is other for other in new_filtered)
+                        ]
+                        if not self.check_if_solution_exists(
+                            candidates, condition, currmodel
+                        ):
+                            logger.debug(
+                                "No solution passes the tests while retaining "
+                                + self.breaking_item[0].id
+                            )
+                            return None
+                for item in new_filtered:
+                    if item not in filtered_list:
+                        filtered_list.append(item)
             # Restoring knockout of newly filtered reactions, which expire after exiting the "with" block above
             for item in new_filtered:
                 if item[1] == ">":

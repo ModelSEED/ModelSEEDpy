@@ -920,6 +920,7 @@ class MSGrowthPhenotypes:
         ignore_experimental_data=False,
         annoont=None,
         reaction_scores={},
+        test_conditions=None,
     ):
         """Simulates all the specified phenotype conditions and saves results
         Parameters
@@ -934,11 +935,16 @@ class MSGrowthPhenotypes:
             Indicates if the fluxes should be saved and returned with the results
         ignore_experimental_data : bool
             Indicates if existing growth data in the phenotype set should be ignored when computing the class of a simulated phenotype
+        test_conditions : list<dict>
+            With gapfill_negatives and msgapfill, filter the gapfilling database once with these conditions before the simulations
         """
         # Discerning input is model or mdlutl and setting internal links
         modelutl = model_or_mdlutl
         if not isinstance(model_or_mdlutl, MSModelUtil):
             modelutl = MSModelUtil.get(model_or_mdlutl)
+        # Prefilter gapfilling database if gapfilling will be performed
+        if gapfill_negatives and msgapfill and test_conditions:
+            msgapfill.prefilter(test_conditions=test_conditions)
         # Establishing output of the simulation method
         summary = {
             "Label": ["Accuracy", "CP", "CN", "FP", "FN", "P", "N"],

@@ -8,6 +8,7 @@ import re
 import json
 from optlang.symbolics import Zero, add
 from cobra import Model, Reaction, Metabolite
+from cobra.flux_analysis import pfba
 from cobra.io import (
     load_json_model,
     save_json_model,
@@ -24,7 +25,7 @@ logger.setLevel(
     logging.WARNING
 )  # When debugging - set this to INFO then change needed messages below from DEBUG to INFO
 
-base_blacklist = {}
+base_blacklist = {"rxn04656": "=", "rxn07589": "<", "rxn07588": "<"}
 zero_threshold = 1e-8
 
 
@@ -65,7 +66,7 @@ class GapfillingPkg(BaseFBAPkg):
                         index_hash[m[2]] = 0
                     index_hash[m[2]] += 1
             else:
-                index_hash["none":0]
+                index_hash["none"] += 1
                 # Iterating over all indecies with more than 10 intracellular compounds:
         return index_hash
 
@@ -74,7 +75,13 @@ class GapfillingPkg(BaseFBAPkg):
             parameters,
             [],
             {
-                "auto_sink": ["cpd02701", "cpd11416", "cpd15302", "cpd03091"],
+                "auto_sink": [
+                    "cpd01042",
+                    "cpd02701",
+                    "cpd11416",
+                    "cpd15302",
+                    "cpd03091",
+                ],
                 "extend_with_template": 1,
                 "model_penalty": 1,
                 "default_gapfill_models": [],
@@ -85,13 +92,16 @@ class GapfillingPkg(BaseFBAPkg):
                 "gapfill_all_indecies_with_default_templates": 1,
                 "gapfill_all_indecies_with_default_models": 1,
                 "default_excretion": 100,
-                "default_uptake": 100,
+                "default_uptake": 0,
                 "minimum_obj": 0.01,
-                "minimize_exchanges": False,
-                "add_max_flux_variables": False,
                 "blacklist": [],
+                "base_media": None,
+                "objective": self.model.objective,
+                "base_media_target_element": "C",
+                "default_exchange_penalty": 0.1,
             },
         )
+
         # Adding model reactions to original reaction list
         self.parameters["original_reactions"] = []
         for rxn in self.model.reactions:
@@ -103,17 +113,31 @@ class GapfillingPkg(BaseFBAPkg):
                 self.parameters["original_reactions"].append([rxn, "<"])
             if rxn.upper_bound > 0:
                 self.parameters["original_reactions"].append([rxn, ">"])
+
         # Adding constraint for target reaction
-        self.parameters["origobj"] = self.model.objective
-        self.pkgmgr.getpkg("ObjConstPkg").build_package(
-            self.parameters["minimum_obj"], None
+        self.set_base_objective(
+            self.parameters["objective"], self.parameters["minimum_obj"]
         )
 
+        # Extending model
+        self.extend_model_for_gapfilling()
+
+        # Computing gapfilling penalties
+        self.compute_gapfilling_penalties()
+
+        # Creating the gapfilling objective function and saving it under self.parameters["gfobj"]
+        self.build_gapfilling_objective_function()
+
+    def extend_model_for_gapfilling(self):
+        """Extends the model for gapfilling
+        Parameters
+        ----------
+        None
+        """
         # Determine all indecies that should be gapfilled
         indexhash = self.get_model_index_hash()
-
         # Iterating over all indecies with more than 10 intracellular compounds:
-        self.gapfilling_penalties = dict()
+        self.base_gapfilling_penalties = dict()
         for index in indexhash:
             if indexhash[index] > 10:
                 if index == "none":
@@ -121,12 +145,12 @@ class GapfillingPkg(BaseFBAPkg):
                         new_penalties = self.extend_model_with_template_for_gapfilling(
                             template, index
                         )
-                        self.gapfilling_penalties.update(new_penalties)
+                        self.base_gapfilling_penalties.update(new_penalties)
                     for gfmdl in self.parameters["default_gapfill_models"]:
                         new_penalties = self.extend_model_with_model_for_gapfilling(
                             gfmdl, index
                         )
-                        self.gapfilling_penalties.update(new_penalties)
+                        self.base_gapfilling_penalties.update(new_penalties)
                 if index in self.parameters["gapfill_templates_by_index"]:
                     for template in self.parameters["gapfill_templates_by_index"][
                         index
@@ -134,97 +158,97 @@ class GapfillingPkg(BaseFBAPkg):
                         new_penalties = self.extend_model_with_template_for_gapfilling(
                             template, index
                         )
-                        self.gapfilling_penalties.update(new_penalties)
+                        self.base_gapfilling_penalties.update(new_penalties)
                 if index in self.parameters["gapfill_models_by_index"]:
                     for gfmdl in self.parameters["gapfill_models_by_index"]:
                         new_penalties = self.extend_model_with_model_for_gapfilling(
                             gfmdl, index
                         )
-                        self.gapfilling_penalties.update(new_penalties)
+                        self.base_gapfilling_penalties.update(new_penalties)
                 if self.parameters["gapfill_all_indecies_with_default_templates"]:
                     for template in self.parameters["default_gapfill_templates"]:
                         new_penalties = self.extend_model_with_template_for_gapfilling(
                             template, index
                         )
-                        self.gapfilling_penalties.update(new_penalties)
+                        self.base_gapfilling_penalties.update(new_penalties)
                 if self.parameters["gapfill_all_indecies_with_default_models"]:
                     for gfmdl in self.parameters["default_gapfill_models"]:
                         new_penalties = self.extend_model_with_model_for_gapfilling(
                             gfmdl, index
                         )
-                        self.gapfilling_penalties.update(new_penalties)
+                        self.base_gapfilling_penalties.update(new_penalties)
+
+    def compute_gapfilling_penalties(
+        self, exclusion_solution=None, reaction_scores=None
+    ):
+        """Computes the penalty of every gapfilling candidate from its base penalty
+        Parameters
+        ----------
+        exclusion_solution : [string rxn_id,string direction]
+            Solution with reaction directions that should be removed from the gapfilling objective function
+        reaction_scores : {string base rxn_id : {string gene : float | {"probability" : float}}}
+            Scores between 0 and 1, by default the reaction_scores parameter. A penalty is
+            multiplied by 2 - the highest score of the reaction.
+        """
+        # Copying the inner dictionaries too, because both steps below change them
+        self.gapfilling_penalties = {
+            rxn_id: dict(penalties)
+            for rxn_id, penalties in self.base_gapfilling_penalties.items()
+        }
+        # Removing exclusion solution reactions from penalties dictionary
+        if exclusion_solution:
+            for item in exclusion_solution:
+                if item[0] in self.gapfilling_penalties:
+                    if (
+                        item[1] == ">"
+                        and "forward" in self.gapfilling_penalties[item[0]]
+                    ):
+                        del self.gapfilling_penalties[item[0]]["forward"]
+                    elif (
+                        item[1] == "<"
+                        and "reverse" in self.gapfilling_penalties[item[0]]
+                    ):
+                        del self.gapfilling_penalties[item[0]]["reverse"]
         # Rescaling penalties by reaction scores and saving genes
+        if not reaction_scores:
+            reaction_scores = self.parameters["reaction_scores"]
         for reaction in self.gapfilling_penalties:
             rxnid = reaction.split("_")[0]
-            if rxnid in self.parameters["reaction_scores"]:
-                highest_score = 0
-                for gene in self.parameters["reaction_scores"][rxnid]:
-                    if highest_score < self.parameters["reaction_scores"][rxnid][gene]:
-                        highest_score = self.parameters["reaction_scores"][rxnid][gene]
-                factor = 0.1
-                if "reverse" in self.gapfilling_penalties[reaction]:
-                    self.gapfilling_penalties[reaction]["reverse"] = (
-                        factor * self.gapfilling_penalties[reaction]["reverse"]
-                    )
-                if "forward" in self.gapfilling_penalties[reaction]:
-                    self.gapfilling_penalties[reaction]["forward"] = (
-                        factor * self.gapfilling_penalties[reaction]["forward"]
-                    )
+            highest_score = 0
+            if rxnid in reaction_scores:
+                for gene in reaction_scores[rxnid]:
+                    score = None
+                    if isinstance(reaction_scores[rxnid][gene], dict):
+                        score = reaction_scores[rxnid][gene]["probability"]
+                    else:
+                        score = reaction_scores[rxnid][gene]
+                    if highest_score < score:
+                        highest_score = score
+            factor = 2 - min(highest_score, 1)
+            if "reverse" in self.gapfilling_penalties[reaction]:
+                self.gapfilling_penalties[reaction]["reverse"] = (
+                    factor * self.gapfilling_penalties[reaction]["reverse"]
+                )
+            if "forward" in self.gapfilling_penalties[reaction]:
+                self.gapfilling_penalties[reaction]["forward"] = (
+                    factor * self.gapfilling_penalties[reaction]["forward"]
+                )
 
-        self.model.solver.update()
-
-        # Creating max flux variables and constraints to be used for global gapfilling and other formulations
-        if self.parameters["add_max_flux_variables"]:
-            for reaction in self.model.reactions:
-                if reaction.id in self.gapfilling_penalties:
-                    if "reverse" in self.gapfilling_penalties[reaction.id]:
-                        self.maxflux_variables[reaction.id][
-                            "reverse"
-                        ] = self.build_variable(
-                            "rmaxf", 0, 1000, "continuous", reaction
-                        )
-                        self.build_constraint(
-                            "rmaxfc",
-                            0,
-                            None,
-                            {
-                                reaction.reverse_variable: -1,
-                                self.maxflux_variables[reaction.id]["reverse"]: 1,
-                            },
-                            reaction,
-                        )
-                    if "forward" in self.gapfilling_penalties[reaction.id]:
-                        self.maxflux_variables[reaction.id][
-                            "forward"
-                        ] = self.build_variable(
-                            "fmaxf", 0, 1000, "continuous", reaction
-                        )
-                        self.build_constraint(
-                            "fmaxfc",
-                            0,
-                            None,
-                            {
-                                reaction.forward_variable: -1,
-                                self.maxflux_variables[reaction.id]["forward"]: 1,
-                            },
-                            reaction,
-                        )
-
-        # Creating the gapfilling objective function and saving it under self.parameters["gfobj"]
+    def build_gapfilling_objective_function(self):
+        """Builds gapfilling objective function for model"""
         reaction_objective = self.model.problem.Objective(Zero, direction="min")
         obj_coef = dict()
         for reaction in self.model.reactions:
             if reaction.id in self.gapfilling_penalties:
-                if self.parameters["minimize_exchanges"] or reaction.id[0:3] != "EX_":
-                    # Minimizing gapfilled reactions
-                    if "reverse" in self.gapfilling_penalties[reaction.id]:
-                        obj_coef[reaction.reverse_variable] = abs(
-                            self.gapfilling_penalties[reaction.id]["reverse"]
-                        )
-                    if "forward" in self.gapfilling_penalties[reaction.id]:
-                        obj_coef[reaction.forward_variable] = abs(
-                            self.gapfilling_penalties[reaction.id]["forward"]
-                        )
+                # Minimizing gapfilled reactions
+                if "reverse" in self.gapfilling_penalties[reaction.id]:
+                    obj_coef[reaction.reverse_variable] = abs(
+                        self.gapfilling_penalties[reaction.id]["reverse"]
+                    )
+                if "forward" in self.gapfilling_penalties[reaction.id]:
+                    obj_coef[reaction.forward_variable] = abs(
+                        self.gapfilling_penalties[reaction.id]["forward"]
+                    )
             else:
                 obj_coef[reaction.forward_variable] = 0
                 obj_coef[reaction.reverse_variable] = 0
@@ -232,8 +256,79 @@ class GapfillingPkg(BaseFBAPkg):
         reaction_objective.set_linear_coefficients(obj_coef)
         self.parameters["gfobj"] = self.model.objective
 
-    def reset_original_objective(self):
-        self.parameters["origobj"] = self.model.objective
+    def create_max_flux_variables(self):
+        """Creates max flux variables needed for the global gapfilling formulation
+        Parameters
+        ----------
+        """
+        for reaction in self.model.reactions:
+            if reaction.id in self.gapfilling_penalties:
+                if "reverse" in self.gapfilling_penalties[reaction.id]:
+                    if reaction.id not in self.maxflux_variables:
+                        self.maxflux_variables[reaction.id] = {}
+                    self.maxflux_variables[reaction.id][
+                        "reverse"
+                    ] = self.build_variable("rmaxf", 0, 1000, "continuous", reaction)
+                    self.build_constraint(
+                        "rmaxfc",
+                        0,
+                        None,
+                        {
+                            reaction.reverse_variable: -1,
+                            self.maxflux_variables[reaction.id]["reverse"]: 1,
+                        },
+                        reaction,
+                    )
+                if "forward" in self.gapfilling_penalties[reaction.id]:
+                    if reaction.id not in self.maxflux_variables:
+                        self.maxflux_variables[reaction.id] = {}
+                    self.maxflux_variables[reaction.id][
+                        "forward"
+                    ] = self.build_variable("fmaxf", 0, 1000, "continuous", reaction)
+                    self.build_constraint(
+                        "fmaxfc",
+                        0,
+                        None,
+                        {
+                            reaction.forward_variable: -1,
+                            self.maxflux_variables[reaction.id]["forward"]: 1,
+                        },
+                        reaction,
+                    )
+
+    def set_base_objective(self, objective, minobjective):
+        """Sets the base objective for the model
+        Parameters
+        ----------
+        objective : string | model.objective
+            ID of reaction to be maximized as the objective or model objective object
+        minobjective : float
+            Minimal objective value to be used
+        """
+        # Setting the objective based on the objective argument
+        if isinstance(objective, str):
+            self.model.objective = self.model.reactions.get_by_id(
+                objective
+            ).flux_expression
+            self.model.objective.direction = "max"
+        else:
+            self.model.objective = objective
+        # Setting original objective field
+        self.original_objective = self.model.objective
+        # Setting minimal objective constraint
+        self.pkgmgr.getpkg("ObjConstPkg").clear()
+        if minobjective:
+            # Keep parameters["minimum_obj"] in sync with the requested minimum so
+            # later reset_objective_minimum(self.parameters["minimum_obj"]) calls
+            # (e.g. inside test_gapfill_database) restore the correct biomass floor
+            # rather than the stale construction-time default. Without this, a
+            # run_gapfilling(minimum_obj=X) with X above the default is silently
+            # relaxed back to the default before the final optimization.
+            self.parameters["minimum_obj"] = minobjective
+            if self.model.objective.direction == "max":
+                self.pkgmgr.getpkg("ObjConstPkg").build_package(minobjective, None)
+            else:
+                self.pkgmgr.getpkg("ObjConstPkg").build_package(None, minobjective)
 
     def extend_model_with_model_for_gapfilling(self, source_model, index):
         new_metabolites = {}
@@ -454,7 +549,11 @@ class GapfillingPkg(BaseFBAPkg):
             self.parameters["default_excretion"],
         )
         for ex in exchanges:
-            new_penalties[ex.id] = {"added": 1, "reverse": 1, "forward": 1}
+            new_penalties[ex.id] = {
+                "added": 1,
+                "reverse": self.parameters["default_exchange_penalty"],
+                "forward": self.parameters["default_exchange_penalty"],
+            }
 
         # Only run this on new demands so we don't readd for all exchanges
         exchanges = self.modelutl.add_exchanges_for_metabolites(
@@ -464,7 +563,11 @@ class GapfillingPkg(BaseFBAPkg):
             "DM_",
         )
         for ex in exchanges:
-            new_penalties[ex.id] = {"added": 1, "reverse": 1, "forward": 1}
+            new_penalties[ex.id] = {
+                "added": 1,
+                "reverse": self.parameters["default_exchange_penalty"],
+                "forward": self.parameters["default_exchange_penalty"],
+            }
 
         # Adding all new reactions to the model at once (much faster than one at a time)
         self.model.add_reactions(new_reactions.values())
@@ -538,6 +641,24 @@ class GapfillingPkg(BaseFBAPkg):
 
         return cobra_reaction
 
+    def set_media(self, media):
+        if self.parameters["base_media"]:
+            reaction_exceptions = []
+            for mediacpd in media.mediacompounds:
+                if not self.parameters["base_media"].find_mediacpd(mediacpd.id):
+                    ex_hash = mediacpd.get_mdl_exchange_hash(self.modelutl)
+                    for mdlcpd in ex_hash:
+                        reaction_exceptions.append(ex_hash[mdlcpd])
+            self.modelutl.pkgmgr.getpkg("ElementUptakePkg").build_package(
+                {self.parameters["base_media_target_element"]: 1},
+                exception_reactions=reaction_exceptions,
+            )
+        self.modelutl.pkgmgr.getpkg("KBaseMediaPkg").build_package(
+            media,
+            self.parameters["default_uptake"],
+            self.parameters["default_excretion"],
+        )
+
     def binary_check_gapfilling_solution(self, solution=None, flux_values=None):
         if solution is None:
             solution = self.compute_gapfilled_solution()
@@ -570,42 +691,108 @@ class GapfillingPkg(BaseFBAPkg):
     def knockout_gf_reactions_outside_solution(self, solution=None, flux_values=None):
         """
         This function is designed to KO all gap filled reactions not included in the solution
+
+        If flux_values is given, the directions that carry flux are kept open instead
         """
-        if solution == None:
-            solution = self.compute_gapfilled_solution()
-        if flux_values == None:
-            flux_values = self.modelutl.compute_flux_values_from_variables()
+        if solution is None:
+            solution = self.compute_gapfilled_solution(flux_values)
+        directions = {**solution["reversed"], **solution["new"]}
         for rxnobj in self.model.reactions:
             if rxnobj.id in self.gapfilling_penalties:
+                keep_reverse = directions.get(rxnobj.id) == "<"
+                keep_forward = directions.get(rxnobj.id) == ">"
+                if flux_values is not None:
+                    keep_reverse = flux_values[rxnobj.id]["reverse"] > zero_threshold
+                    keep_forward = flux_values[rxnobj.id]["forward"] > zero_threshold
                 if (
                     "reverse" in self.gapfilling_penalties[rxnobj.id]
-                    and flux_values[rxnobj.id]["reverse"] <= zero_threshold
+                    and not keep_reverse
                 ):
                     rxnobj.lower_bound = 0
                 if (
                     "forward" in self.gapfilling_penalties[rxnobj.id]
-                    and flux_values[rxnobj.id]["forward"] <= zero_threshold
+                    and not keep_forward
                 ):
                     rxnobj.upper_bound = 0
                 rxnobj.update_variable_bounds()
 
-    def run_test_conditions(self, condition_list, solution=None, max_iterations=10):
-        if solution == None:
-            solution = self.compute_gapfilled_solution()
+    def expansion_test_candidates(self, reaction_list, *condition_lists):
+        """Returns the items of reaction_list that reaction_expansion_test may block
+
+        reaction_expansion_test blocks a direction of any candidate whose removal
+        lets a test condition pass. Blocking the reaction a condition maximizes
+        always lets an is_max_threshold test pass, so a test objective offered as a
+        candidate (e.g. the ATP hydrolysis reaction of the ATP tests) can be blocked
+        in place of the reactions that actually break the test, which leaves the
+        test unable to fail for the rest of gapfilling. Biomass reactions are
+        excluded too, as are exchange, demand and sink reactions, which build_package
+        already leaves out of original_reactions: KBaseMediaPkg rewrites exchange
+        bounds whenever a test condition or media is applied, so blocking one has
+        no lasting effect on the gapfilling database.
+
+        Parameters
+        ----------
+        reaction_list : list<[obj reaction,{>|<}]>
+            Candidate reactions and directions
+        condition_lists : list<dict>
+            Condition lists whose "objective" reactions must not be candidates
+
+        Returns
+        -------
+        list<[obj reaction,{>|<}]>
+            The same items, without the excluded reactions
+        """
+        objective_ids = set()
+        for condition_list in condition_lists:
+            for condition in condition_list or []:
+                objective = condition.get("objective")
+                if isinstance(objective, str):
+                    objective_ids.add(objective)
+                elif hasattr(objective, "id"):
+                    objective_ids.add(objective.id)
+        candidates = []
+        for item in reaction_list:
+            reaction = item[0]
+            sbo = reaction.annotation.get("sbo")
+            if (
+                reaction.id in objective_ids
+                or FBAHelper.is_ex(reaction)
+                or FBAHelper.is_biomass(reaction)
+                or sbo == "SBO:0000629"
+                or (isinstance(sbo, list) and "SBO:0000629" in sbo)
+            ):
+                continue
+            candidates.append(item)
+        logger.debug(
+            "Expansion test candidates: %d of %d", len(candidates), len(reaction_list)
+        )
+        return candidates
+
+    def find_failing_reactions(self, condition_list, solution):
+        """Finds the reactions of a solution that make the model fail a test condition
+        Parameters
+        ----------
+        condition_list : list<dict>
+            Conditions to test on the model with no other gapfilled reactions
+        solution : dict
+            Gapfilling solution to be tested
+
+        Returns
+        -------
+        list<[obj reaction,{>|<}]>
+            Empty if every test passes, None if a test fails even without the solution
+        """
         reaction_list = []
-        for rxnid in solution["reversed"]:
-            reaction_list.append(
-                [self.model.reactions.get_by_id(rxnid), solution["reversed"][rxnid]]
-            )
-        for rxnid in solution["new"]:
-            reaction_list.append(
-                [self.model.reactions.get_by_id(rxnid), solution["new"][rxnid]]
-            )
-        filtered_list = []
+        for rxn_type in ["reversed", "new"]:
+            for rxnid in solution[rxn_type]:
+                reaction_list.append(
+                    [self.model.reactions.get_by_id(rxnid), solution[rxn_type][rxnid]]
+                )
+        reaction_list = self.expansion_test_candidates(reaction_list, condition_list)
         with self.model:
             # Setting all gapfilled reactions not in the solution to zero
             self.knockout_gf_reactions_outside_solution(solution)
-            self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"]["1"].lb = 0
+            self.reset_objective_minimum(0, False)
             for condition in condition_list:
                 condition["change"] = True
             filtered_list = self.modelutl.reaction_expansion_test(
@@ -613,68 +800,194 @@ class GapfillingPkg(BaseFBAPkg):
             )
             for condition in condition_list:
                 condition["change"] = False
+        # Restoring lower bound on biomass constraint
+        self.reset_objective_minimum(self.parameters["minimum_obj"])
+        if filtered_list is None:
+            # reaction_expansion_test's sentinel: a test fails even with every
+            # candidate reaction blocked, so no filtering can make it pass
+            logger.warning(
+                "Gapfilling test conditions cannot be met by any filtering of the solution"
+            )
+        return filtered_list
+
+    def block_reactions(self, reaction_list):
+        """Closes the direction of every item in a list<[obj reaction,{>|<}]>"""
+        for item in reaction_list:
+            logger.debug("Filtering:" + item[0].id + item[1])
+            if item[1] == ">":
+                self.model.reactions.get_by_id(item[0].id).upper_bound = 0
+            else:
+                self.model.reactions.get_by_id(item[0].id).lower_bound = 0
+
+    def run_test_conditions(self, condition_list, solution=None, max_iterations=10):
+        if solution is None:
+            solution = self.compute_gapfilled_solution()
+        filtered_list = self.find_failing_reactions(condition_list, solution)
+        if filtered_list is None:
+            return None
         if len(filtered_list) > 0:
             if max_iterations > 0:
                 logger.warning("Gapfilling test failed " + str(11 - max_iterations))
                 # Forcing filtered reactions to zero
-                for item in filtered_list:
-                    if item[1] == ">":
-                        self.model.reactions.get_by_id(item[0].id).upper_bound = 0
-                    else:
-                        self.model.reactions.get_by_id(item[0].id).lower_bound = 0
-                # Restoring lower bound on biomass constraint
-                self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"][
-                    "1"
-                ].lb = self.parameters["minimum_obj"]
+                self.block_reactions(filtered_list)
                 # Reoptimizing
-                self.model.optimize()
+                if self.model.optimize().status != "optimal":
+                    return None
                 return self.run_test_conditions(
                     condition_list, None, max_iterations - 1
                 )
             return None
         return solution
 
-    def test_gapfill_database(self):
-        self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"]["1"].lb = 0
-        self.model.objective = self.parameters["origobj"]
-        solution = self.model.optimize()
+    def test_gapfill_database(self, active_reactions=None):
+        """Tests if the target can reach its minimum objective with every candidate available
+        Parameters
+        ----------
+        active_reactions : list<[string rxn_id,string direction]>
+            If given, the forward reactions active in a parsimonious solution are added to it
+        """
+        self.reset_objective_minimum(0, False)
+        self.model.objective = self.original_objective
+        self.test_solution = self.model.optimize()
         logger.debug(
             "Objective with gapfill database:"
-            + str(solution.objective_value)
+            + str(self.test_solution.objective_value)
             + "; min objective:"
             + str(self.parameters["minimum_obj"])
         )
-        self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"]["1"].lb = self.parameters[
-            "minimum_obj"
-        ]
+        self.reset_objective_minimum(self.parameters["minimum_obj"])
         self.model.objective = self.parameters["gfobj"]
-        if solution.objective_value < self.parameters["minimum_obj"]:
+        if (
+            self.test_solution.objective_value < self.parameters["minimum_obj"]
+            or self.test_solution.status == "infeasible"
+        ):
             return False
+        if active_reactions is not None:
+            # Running pFBA to determine active reactions for nonzero objective
+            solution = pfba(self.model)
+            for rxn in self.model.reactions:
+                if solution.fluxes[rxn.id] > 0:
+                    active_reactions.append([rxn.id, ">"])
         return True
 
-    def set_min_objective(self, min_objective):
-        self.parameters["minimum_obj"] = min_objective
-        self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"]["1"].lb = self.parameters[
-            "minimum_obj"
-        ]
+    def reset_objective_minimum(self, min_objective, reset_params=True):
+        if reset_params and min_objective != 0:
+            self.parameters["minimum_obj"] = min_objective
+        if "1" not in self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"]:
+            self.pkgmgr.getpkg("ObjConstPkg").build_package(min_objective, None)
+        if min_objective == 0:
+            if self.parameters["minimum_obj"] > 0:
+                self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"]["1"].lb = 0
+            if self.parameters["minimum_obj"] < 0:
+                self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"]["1"].ub = 0
+        else:
+            if min_objective > 0:
+                self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"][
+                    "1"
+                ].lb = min_objective
+            if min_objective < 0:
+                self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"][
+                    "1"
+                ].ub = min_objective
 
-    def filter_database_based_on_tests(self, test_conditions):
+    def filter_database_based_on_tests(
+        self,
+        test_conditions,
+        growth_conditions=None,
+        base_filter=None,
+        base_target="rxn00062_c0",
+        base_filter_only=False,
+        all_noncore=True,
+        active_reaction_sets=None,
+    ):
+        """Blocks the reactions that make the model fail a test condition
+        Parameters
+        ----------
+        test_conditions : list<dict>
+            Conditions the filtered model must pass
+        growth_conditions : list<dict>
+            Conditions that must still pass when a reaction of the original model is blocked
+        base_filter : dict
+            A "gf_filter" attribute from an earlier run, blocked before testing
+        base_target : string
+            The objective in base_filter whose reactions are blocked
+        base_filter_only : bool
+            Block the reactions in base_filter and test nothing else
+        all_noncore : bool
+            Test the noncore reactions of the original model as well as the candidates
+        active_reaction_sets : list<list<[string rxn_id,string direction]>>
+            Reactions active in each growth condition, used to order the tests
+        """
+        # Saving the current media
+        current_media = self.get_current_media()
+        # Clearing element uptake constraints
+        self.pkgmgr.getpkg("ElementUptakePkg").clear()
         # Setting the minimal growth constraint to zero
-        self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"]["1"].lb = 0
+        self.reset_objective_minimum(0, False)
+        # Applying base filter
+        if base_filter != None:
+            for media_id in base_filter:
+                if base_target in base_filter[media_id]:
+                    for threshold in base_filter[media_id][base_target]:
+                        for rxn_id in base_filter[media_id][base_target][threshold]:
+                            for direction in base_filter[media_id][base_target][
+                                threshold
+                            ][rxn_id]:
+                                if rxn_id in self.model.reactions:
+                                    rxnobj = self.model.reactions.get_by_id(rxn_id)
+                                    if direction == ">":
+                                        rxnobj.upper_bound = 0
+                                    else:
+                                        rxnobj.lower_bound = 0
         # Filtering the database of any reactions that violate the specified tests
-        filetered_list = []
-        with self.model:
-            rxnlist = []
-            for reaction in self.model.reactions:
-                if reaction.id in self.gapfilling_penalties:
-                    if "reverse" in self.gapfilling_penalties[reaction.id]:
-                        rxnlist.append([reaction, "<"])
-                    if "forward" in self.gapfilling_penalties[reaction.id]:
-                        rxnlist.append([reaction, ">"])
-
-            filtered_list = self.modelutl.reaction_expansion_test(
-                rxnlist, test_conditions
-            )
+        filtered_list = []
+        if not base_filter_only:
+            with self.model:
+                rxnlist = []
+                rxndict = {}
+                for reaction in self.model.reactions:
+                    if reaction.id in self.gapfilling_penalties:
+                        rxndict[reaction.id] = 1
+                        if "reverse" in self.gapfilling_penalties[reaction.id]:
+                            rxnlist.append([reaction, "<"])
+                        if "forward" in self.gapfilling_penalties[reaction.id]:
+                            rxnlist.append([reaction, ">"])
+                    elif all_noncore and not self.modelutl.is_core(reaction):
+                        rxndict[reaction.id] = 1
+                        if reaction.lower_bound < 0:
+                            rxnlist.append([reaction, "<"])
+                        if reaction.upper_bound > 0:
+                            rxnlist.append([reaction, ">"])
+                rxnlist = self.expansion_test_candidates(
+                    rxnlist, test_conditions, growth_conditions
+                )
+                logger.debug("Full model: %d", len(self.modelutl.model.reactions))
+                logger.debug("Gapfilling count: %d", len(self.gapfilling_penalties))
+                logger.debug("Reaction list: %d", len(rxndict))
+                filtered_list = self.modelutl.reaction_expansion_test(
+                    rxnlist, test_conditions, active_reaction_sets=active_reaction_sets
+                )
+                if filtered_list is None:
+                    # reaction_expansion_test's sentinel: the model fails a test even with every
+                    # gapfilling candidate blocked, so no filtering can make the tests pass
+                    raise ValueError(
+                        "gapfilling test conditions fail even with every gapfilling candidate "
+                        "blocked: the model itself violates them (e.g. makes ATP on the empty "
+                        "medium) -- check its draft reactions before gapfilling with tests"
+                    )
+        # Adding base filter reactions to model
+        if base_filter != None:
+            gf_filter_att = self.modelutl.get_attributes("gf_filter", {})
+            for media_id in base_filter:
+                media_att = gf_filter_att.setdefault(media_id, {})
+                for threshold, rxns in (
+                    base_filter[media_id].get(base_target, {}).items()
+                ):
+                    threshold_att = media_att.setdefault(base_target, {}).setdefault(
+                        threshold, {}
+                    )
+                    for rxn_id in rxns:
+                        threshold_att.setdefault(rxn_id, {}).update(rxns[rxn_id])
         # Now constraining filtered reactions to zero
         for item in filtered_list:
             logger.debug("Filtering:" + item[0].id + item[1])
@@ -686,9 +999,7 @@ class GapfillingPkg(BaseFBAPkg):
         if not self.test_gapfill_database():
             # Now we need to restore a minimal set of filtered reactions such that we permit the minimum objective to be reached
             # Restoring the minimum objective constraint
-            self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"][
-                "1"
-            ].lb = self.parameters["minimum_obj"]
+            self.reset_objective_minimum(self.parameters["minimum_obj"])
             new_objective = self.model.problem.Objective(Zero, direction="min")
             filterobjcoef = dict()
             for item in filtered_list:
@@ -722,21 +1033,28 @@ class GapfillingPkg(BaseFBAPkg):
                         rxn.lower_bound = 0
             logger.debug("Reactions unfiltered:" + str(count))
             # Checking for model reactions that can be removed to enable all tests to pass
-            self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"]["1"].lb = 0
+            self.reset_objective_minimum(0, False)
             filtered_list = self.modelutl.reaction_expansion_test(
-                self.parameters["original_reactions"], test_conditions
+                self.expansion_test_candidates(
+                    self.parameters["original_reactions"],
+                    test_conditions,
+                    growth_conditions,
+                ),
+                test_conditions,
+                positive_growth=growth_conditions,
             )
-            for item in filtered_list:
-                logger.debug("Filtering:" + item[0].id + item[1])
-                if item[1] == ">":
-                    self.model.reactions.get_by_id(item[0].id).upper_bound = 0
-                else:
-                    self.model.reactions.get_by_id(item[0].id).lower_bound = 0
+            if filtered_list:
+                for item in filtered_list:
+                    logger.debug("Filtering:" + item[0].id + item[1])
+                    if item[1] == ">":
+                        self.model.reactions.get_by_id(item[0].id).upper_bound = 0
+                    else:
+                        self.model.reactions.get_by_id(item[0].id).lower_bound = 0
         # Restoring gapfilling objective function and minimal objective constraint
-        self.pkgmgr.getpkg("ObjConstPkg").constraints["objc"]["1"].lb = self.parameters[
-            "minimum_obj"
-        ]
+        self.reset_objective_minimum(self.parameters["minimum_obj"])
         self.model.objective = self.parameters["gfobj"]
+        if current_media:
+            self.set_media(current_media)
         return True
 
     def compute_gapfilled_solution(self, flux_values=None):
