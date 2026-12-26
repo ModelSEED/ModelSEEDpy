@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import logging
+import os
 import re
 import time
 import json
@@ -20,6 +21,260 @@ logger = logging.getLogger(__name__)
 logger.setLevel(
     logging.INFO
 )  # When debugging - set this to INFO then change needed messages below from DEBUG to INFO
+
+
+# Central carbon and energy metabolism, with the direction each reaction runs in.
+# is_core() falls back to these ids when a model has no "core_reactions" attribute.
+core_rxns = {
+    "rxn00994_c0": "<",
+    "rxn00151_c0": ">",
+    "rxn24606_c0": ">",
+    "rxn00161_c0": ">",
+    "rxn14426_c0": ">",
+    "rxn00762_c0": "=",
+    "rxn05145_c0": ">",
+    "rxn00871_c0": ">",
+    "rxn01236_c0": "<",
+    "rxn05226_c0": ">",
+    "rxn01116_c0": "=",
+    "rxn00251_c0": "=",
+    "rxn05602_c0": "=",
+    "rxn09001_c0": ">",
+    "rxn00995_c0": ">",
+    "rxn14419_c0": ">",
+    "rxn14420_c0": ">",
+    "rxn24607_c0": "=",
+    "rxn00324_c0": "<",
+    "rxn01334_c0": "=",
+    "rxn05209_c0": "=",
+    "rxn00611_c0": "=",
+    "rxn00544_c0": "<",
+    "rxn01121_c0": ">",
+    "rxn03249_c0": "=",
+    "rxn00392_c0": "=",
+    "rxn05581_c0": "=",
+    "rxn00990_c0": ">",
+    "rxn00985_c0": "=",
+    "sul00004_c0": "=",
+    "rxn00160_c0": ">",
+    "rxn00615_c0": ">",
+    "rxn09003_c0": ">",
+    "rxn00083_c0": ">",
+    "rxn05493_c0": "=",
+    "rxn00248_c0": "=",
+    "rxn00678_c0": "=",
+    "rxn00558_c0": "=",
+    "rxn02376_c0": "=",
+    "rxn24608_c0": ">",
+    "rxn14424_c0": ">",
+    "rxn09174_c0": "=",
+    "rxn03250_c0": "=",
+    "rxn00162_c0": ">",
+    "rxn00549_c0": ">",
+    "rxn00779_c0": ">",
+    "rxn05573_c0": ">",
+    "rxn00506_c0": ">",
+    "rxn14425_c0": ">",
+    "rxn01872_c0": "=",
+    "rxn01996_c0": "=",
+    "rxn00507_c0": ">",
+    "rxn08528_c0": "=",
+    "rxn24609_c0": "=",
+    "rxn03884_c0": ">",
+    "rxn05488_c0": "=",
+    "rxn03079_c0": "=",
+    "rxn24610_c0": "=",
+    "rxn00178_c0": ">",
+    "rxn08793_c0": ">",
+    "rxn01130_c0": ">",
+    "rxn00512_c0": "<",
+    "rxn08355_c0": ">",
+    "rxn02342_c0": ">",
+    "rxn02314_c0": "=",
+    "rxn39373_c0": "=",
+    "rxn31759_c0": "=",
+    "rxn11937_c0": "<",
+    "rxn46184_c0": "=",
+    "rxn01123_c0": ">",
+    "rxn14421_c0": ">",
+    "rxn00379_c0": ">",
+    "rxn08734_c0": ">",
+    "rxn00668_c0": "=",
+    "rxn14418_c0": ">",
+    "rxn10570_c0": "=",
+    "rxn05553_c0": ">",
+    "rxn09295_c0": ">",
+    "rxn05759_c0": "=",
+    "rxn01343_c0": ">",
+    "rxn00545_c0": ">",
+    "rxn00250_c0": "=",
+    "rxn00785_c0": "=",
+    "rxn00305_c0": ">",
+    "rxn01387_c0": "=",
+    "rxn00974_c0": "=",
+    "rxn00604_c0": ">",
+    "rxn00875_c0": ">",
+    "rxn05528_c0": ">",
+    "rxn00623_c0": "<",
+    "rxn13974_c0": "<",
+    "rxn00770_c0": "=",
+    "rxn08900_c0": ">",
+    "rxn05468_c0": ">",
+    "rxn00199_c0": ">",
+    "rxn00499_c0": "=",
+    "rxn06493_c0": "=",
+    "rxn01275_c0": ">",
+    "rxn14412_c0": ">",
+    "rxn01106_c0": "=",
+    "rxn08428_c0": "=",
+    "rxn00777_c0": "=",
+    "rxn03644_c0": "=",
+    "rxn14414_c0": ">",
+    "rxn01480_c0": "=",
+    "rxn06526_c0": "=",
+    "rxn00543_c0": "=",
+    "rxn01115_c0": ">",
+    "rxn01870_c0": "=",
+    "rxn00677_c0": "=",
+    "rxn00799_c0": "=",
+    "rxn08975_c0": ">",
+    "rxn03240_c0": "=",
+    "rxn05312_c0": "<",
+    "rxn08558_c0": ">",
+    "sul00008_c0": ">",
+    "rxn01187_c0": ">",
+    "rxn00171_c0": "=",
+    "rxn15383_c0": ">",
+    "rxn00224_c0": "=",
+    "rxn03127_c0": "=",
+    "rxn01834_c0": "=",
+    "rxn24613_c0": "=",
+    "rxn14428_c0": "<",
+    "rxn08689_c0": "=",
+    "rxn02527_c0": ">",
+    "rxn00336_c0": ">",
+    "rxn05040_c0": ">",
+    "rxn08783_c0": ">",
+    "rxn14427_c0": ">",
+    "rxn00616_c0": "=",
+    "rxn05313_c0": ">",
+    "rxn03020_c0": "=",
+    "rxn11322_c0": "=",
+    "rxn00206_c0": "<",
+    "rxn09167_c0": ">",
+    "rxn10122_c0": ">",
+    "rxn00763_c0": "=",
+    "rxn06299_c0": "=",
+    "rxn05561_c0": "=",
+    "rxn08966_c0": "=",
+    "rxn10471_c0": "=",
+    "rxn15962_c0": "<",
+    "rxn00786_c0": "=",
+    "rxn00157_c0": "<",
+    "rxn00216_c0": "=",
+    "rxn00077_c0": "=",
+    "rxn01241_c0": "=",
+    "rxn01100_c0": "=",
+    "rxn00748_c0": ">",
+    "rxn00935_c0": "=",
+    "rxn00548_c0": "=",
+    "rxn08557_c0": ">",
+    "rxn05466_c0": "=",
+    "rxn08655_c0": ">",
+    "rxn00441_c0": ">",
+    "rxn01476_c0": ">",
+    "rxn02168_c0": "=",
+    "rxn00569_c0": "<",
+    "rxn17445_c0": ">",
+    "rxn01274_c0": ">",
+    "rxn00006_c0": "<",
+    "rxn08792_c0": ">",
+    "rxn08691_c0": "=",
+    "sul00003_c0": "=",
+    "rxn04794_c0": "=",
+    "rxn00568_c0": "<",
+    "rxn00225_c0": "=",
+    "rxn09318_c0": "=",
+    "rxn01057_c0": "=",
+    "rxn00247_c0": ">",
+    "rxn00285_c0": "=",
+    "rxn09004_c0": "=",
+    "rxn24612_c0": "=",
+    "rxn00371_c0": ">",
+    "rxn00159_c0": ">",
+    "rxn01333_c0": "=",
+    "rxn01388_c0": "=",
+    "rxn02480_c0": "=",
+    "rxn02167_c0": ">",
+    "rxn08971_c0": ">",
+    "rxn00612_c0": "=",
+    "rxn01806_c0": ">",
+    "rxn00148_c0": "<",
+    "rxn00122_c0": ">",
+    "rxn05469_c0": "=",
+    "rxn00265_c0": ">",
+    "rxn00330_c0": "<",
+    "rxn00602_c0": "<",
+    "rxn08179_c0": ">",
+    "rxn09269_c0": ">",
+    "rxn01200_c0": "=",
+    "rxn08556_c0": ">",
+    "rxn05627_c0": ">",
+    "rxn08656_c0": ">",
+    "rxn00097_c0": "=",
+    "rxn05319_c0": "=",
+    "rxn03085_c0": "=",
+    "rxn08178_c0": ">",
+    "rxn00747_c0": "=",
+    "rxn05559_c0": "=",
+    "rxn09314_c0": ">",
+    "rxn15961_c0": "=",
+    "rxn08976_c0": ">",
+    "rxn00172_c0": "<",
+    "rxn00868_c0": "<",
+    "rxn08173_c0": "=",
+    "rxn00102_c0": "=",
+    "rxn09272_c0": ">",
+    "rxn03126_c0": "=",
+    "sul00002_c0": "=",
+    "rxn01871_c0": "<",
+    "rxn00500_c0": "=",
+    "rxn00175_c0": ">",
+    "rxn00459_c0": "=",
+    "rxn24611_c0": "=",
+    "rxn09008_c0": "=",
+    "rxn00173_c0": "=",
+    "rxn33011_c0": "=",
+    "rxn08901_c0": ">",
+    "rxn00782_c0": "<",
+    "rxn03643_c0": "=",
+    "rxn08527_c0": "=",
+    "rxn00869_c0": "<",
+    "rxn05651_c0": "=",
+    "rxn10126_c0": ">",
+    "rxn00874_c0": "=",
+    "rxn10577_c0": ">",
+    "rxn00001_c0": ">",
+    "sul00010_c0": ">",
+    "rxn05625_c0": "=",
+    "rxn00670_c0": "=",
+    "rxn00147_c0": ">",
+    "rxn00288_c0": ">",
+    "rxn06777_c0": "=",
+    "rxn01452_c0": "<",
+    "rxn08518_c0": ">",
+    "rxn14422_c0": ">",
+    "rxn01477_c0": ">",
+    "rxn08350_c0": "=",
+    "rxn00256_c0": "<",
+    "rxn08977_c0": ">",
+    "rxn00781_c0": "=",
+    "rxn05467_c0": "=",
+    "rxn00011_c0": "<",
+    "rxn39175_c0": "=",
+    "rxn14423_c0": ">",
+    "rxn40505_c0": "=",
+}
 
 
 class MSModelUtil:
@@ -99,6 +354,49 @@ class MSModelUtil:
         else:
             return None
 
+    @staticmethod
+    def build_from_kbase_json_file(filename, kbaseapi):
+        """
+        Builds an MSModelUtil object from a KBase JSON file.
+
+        Args:
+            filename (str): The path to the KBase JSON file.
+            kbaseapi (KBaseAPI): An instance of the KBase API.
+
+        Returns:
+            An MSModelUtil object representing the contents of the KBase JSON file.
+        """
+        factory = kbaseapi.KBaseObjectFactory()
+        model = factory.build_object_from_file(filename, "KBaseFBA.FBAModel")
+        return MSModelUtil(model)
+
+    @staticmethod
+    def from_cobrapy(filename):
+        """
+        Loads a cobrapy model from a file.
+
+        Parameters
+        ----------
+        filename: str
+            The name of the file to load the model from.
+
+        Returns
+        -------
+        MSModelUtil
+            An MSModelUtil object containing the loaded model.
+        """
+        if filename[-5:].lower() == ".json":
+            model = cobra.io.load_json_model(filename)
+        elif filename[-4:].lower() == ".xml":
+            # Resetting the logging level in cobrapy to avoid excess output
+            logging.getLogger("cobra.io.sbml").setLevel(logging.ERROR)
+            model = cobra.io.read_sbml_model(filename)
+        else:
+            raise ValueError(
+                f"Cannot tell the format of {filename}: expected a .json or .xml file"
+            )
+        return MSModelUtil(model)
+
     def __init__(self, model):
         self.model = model
         self.pkgmgr = MSPackageManager.get_pkg_mgr(model)
@@ -110,7 +408,11 @@ class MSModelUtil:
         self.test_objective = None
         self.reaction_scores = None
         self.score = None
+        self.breaking_item = None
         self.integrated_gapfillings = []
+        self.atp_tests = None
+        self.reliability_scores = None
+        self._base_reliability_scores = None
         self.attributes = {}
         if hasattr(self.model, "computed_attributes"):
             if self.model.computed_attributes:
@@ -133,6 +435,160 @@ class MSModelUtil:
         with open(lpfilename, "w") as out:
             out.write(str(self.model.solver))
 
+    def save_model(self, filename, format="json"):
+        """
+        Saves the associated cobrapy model to a json file
+
+        Parameters
+        ----------
+        filename: name of the file the model should be saved to
+        """
+        if format == "json":
+            cobra.io.save_json_model(self.model, filename)
+        elif format == "xml":
+            cobra.io.write_sbml_model(self.model, filename)
+        else:
+            raise ValueError(f"Unknown model format {format}: expected json or xml")
+
+    def print_solutions(self, solution_hash, filename="reaction_solutions.csv"):
+        records = []
+        for rxn in self.model.reactions:
+            record = {
+                "id": rxn.id,
+                "name": rxn.name,
+                "equation": rxn.build_reaction_string(use_metabolite_names=True),
+            }
+            records.append(record)
+            for key in solution_hash:
+                record[key] = solution_hash[key].fluxes[rxn.id]
+        df = pd.DataFrame.from_records(records)
+        df.to_csv(filename)
+
+    def set_media(self, media):
+        """
+        Sets the media of the model from a media object or dictionary
+
+        Parameters
+        ----------
+        media: MSMedia object | dict : media object or dictionary with media formulation
+        """
+        if isinstance(media, dict):
+            from modelseedpy.core.msmedia import MSMedia
+
+            media = MSMedia.from_dict(media)
+        self.pkgmgr.getpkg("KBaseMediaPkg").build_package(media)
+
+    def get_atputl(
+        self,
+        atp_media_filename=None,
+        core_template=None,
+        gapfilling_delta=0,
+        max_gapfilling=0,
+        forced_media=[],
+        remake_atputil=False,
+    ):
+        """
+        Returns and creates, if needed, an atp correction object for the model
+
+        Parameters
+        ----------
+        core_template (optional) : MSTemplate object with core reactions
+        atp_media_filename (optional) : string to tsv file with ATP media formulations
+        gapfilling_delta (optional) : maximum difference in gapfilling to accept ATP condition
+        max_gapfilling (optional) : maximum gapfilling allowable to accept an ATP growth condition
+        forced_media (optional) : list of media in which model MUST make ATP
+
+        Returns
+        -------
+        MSATPCorrection : Object for ATP correction
+
+        Raises
+        ------
+        """
+        if not self.atputl or remake_atputil:
+            from modelseedpy.core.msatpcorrection import MSATPCorrection
+
+            self.atputl = MSATPCorrection(
+                self,
+                core_template,
+                [],
+                load_default_medias=True,
+                max_gapfilling=max_gapfilling,
+                gapfilling_delta=gapfilling_delta,
+                forced_media=forced_media,
+                default_media_path=atp_media_filename,
+            )
+        return self.atputl
+
+    def get_atp_tests(
+        self,
+        core_template=None,
+        atp_media_filename=None,
+        recompute=False,
+        remake_atputil=False,
+    ):
+        """
+        Attempts to get ATP tests from attributes and failing that compute denovo using MSATPCorrection
+
+        Parameters
+        ----------
+        core_template (optional) : MSTemplate object with core reactions
+        atp_media_filename (optional) : string to tsv file with ATP media formulations
+
+        Returns
+        -------
+        list<{"media":obj media,"is_max_threshold":bool,"threshold":float,"objective":string}>
+            List of test specifications
+
+        Raises
+        ------
+        """
+        # Creating MSATPCorrection object which we need regardless
+        atpcorrection = self.get_atputl(
+            core_template=core_template,
+            atp_media_filename=atp_media_filename,
+            remake_atputil=remake_atputil,
+        )
+        # Returning cached tests if available
+        if self.atp_tests and not recompute:
+            return self.atp_tests
+        # Attempting to pull ATP tests from attributes
+        if not recompute:
+            logger.debug("Getting tests from attributes")
+            atp_analysis = self.get_attributes("ATP_analysis", None)
+            if atp_analysis:
+                if "tests" in atp_analysis:
+                    self.atp_tests = []
+                    for item in atp_analysis["tests"]:
+                        if item in atpcorrection.media_hash:
+                            self.atp_tests.append(
+                                {
+                                    "media": atpcorrection.media_hash[item],
+                                    "is_max_threshold": True,
+                                    "threshold": atp_analysis["tests"][item][
+                                        "threshold"
+                                    ],
+                                    "objective": atp_analysis["tests"][item][
+                                        "objective"
+                                    ],
+                                }
+                            )
+                    return self.atp_tests
+                else:
+                    logger.warning(
+                        "tests attribute missing in ATP analysis. Must recalculate ATP tests!"
+                    )
+            else:
+                logger.warning(
+                    "ATP analysis attributes missing. Must recalculate ATP tests!"
+                )
+        # If recompute called for or if attributes are missing, recompute tests
+        if not core_template:
+            logger.warning("Cannot recompute ATP tests without a core template!")
+            return None
+        self.atp_tests = atpcorrection.build_tests()
+        return self.atp_tests
+
     def build_metabolite_hash(self):
         self.metabolite_hash = {}
         self.search_metabolite_hash = {}
@@ -140,7 +596,7 @@ class MSModelUtil:
             self.add_name_to_metabolite_hash(met.id, met)
             self.add_name_to_metabolite_hash(met.name, met)
             for anno in met.annotation:
-                if isinstance(met.annotation[anno], list):
+                if isinstance(met.annotation[anno], (list, set)):
                     for item in met.annotation[anno]:
                         self.add_name_to_metabolite_hash(item, met)
                 else:
@@ -149,11 +605,13 @@ class MSModelUtil:
     def add_name_to_metabolite_hash(self, name, met):
         if name not in self.metabolite_hash:
             self.metabolite_hash[name] = []
-        self.metabolite_hash[name].append(met)
+        if met not in self.metabolite_hash[name]:
+            self.metabolite_hash[name].append(met)
         sname = MSModelUtil.search_name(name)
         if sname not in self.search_metabolite_hash:
             self.search_metabolite_hash[sname] = []
-        self.search_metabolite_hash[sname].append(met)
+        if met not in self.search_metabolite_hash[sname]:
+            self.search_metabolite_hash[sname].append(met)
 
     def find_met(self, name, compartment=None):
         if self.metabolite_hash == None:
@@ -165,7 +623,7 @@ class MSModelUtil:
                 array = met.id.split("_")
                 if array[1] == compartment or met.compartment == compartment:
                     return [met]
-            return None
+            return []
         sname = MSModelUtil.search_name(name)
         if sname in self.search_metabolite_hash:
             if not compartment:
@@ -174,7 +632,7 @@ class MSModelUtil:
                 array = met.id.split("_")
                 if array[1] == compartment or met.compartment == compartment:
                     return [met]
-            return None
+            return []
         logger.info(name + " not found in model!")
         return []
 
@@ -336,11 +794,276 @@ class MSModelUtil:
                     )
                 metabolites_to_add[cobramet] = stoich
             cobra_reaction.add_metabolites(metabolites_to_add)
-            cobra_reaction.reaction
-            print(cobra_reaction.id)
-        print(len(output))
         self.model.add_reactions(output)
         return output
+
+    def add_transport_and_exchange_for_metabolite(
+        self, met, direction="=", prefix="trans", override=False
+    ):
+        # If met is a string, attempt to find the associated metabolite
+        if isinstance(met, str):
+            mets = self.find_met(met)
+            if len(mets) == 0:
+                logger.critical("Metabolite " + met + " not found in model")
+                return None
+            met = mets[0]
+        # Breaking down the ID to see the compartment and index - ID must take form <base id>_<compartment><index>
+        output = MSModelUtil.parse_id(met)
+        if not output:
+            logger.critical(
+                "Transport metabolite ID " + met.id + " not in proper format"
+            )
+            return None
+        (baseid, compartment, index) = output
+        # Checking if exchange already exists
+        if baseid + "_e0" in self.model.metabolites and not override:
+            logger.critical(
+                "Transport reaction appears to already exist for "
+                + met.id
+                + ". Override if transport still desired."
+            )
+            return None
+        elif baseid + "_e0" not in self.model.metabolites:
+            exmet = Metabolite(
+                baseid + "_e0",
+                name=met.name + "_e0",
+                compartment="e0",
+                charge=met.charge,
+                formula=met.formula,
+            )
+            self.model.add_metabolites([exmet])
+        else:
+            exmet = self.model.metabolites.get_by_id(baseid + "_e0")
+        # Checking charge so transport will be charge balanced
+        hmet = None
+        exhmet = None
+        charge = met.charge or 0
+        if charge != 0:
+            # Finding H+ compound in model:
+            output = self.find_met("cpd00067", compartment + str(index))
+            if len(output) > 0:
+                hmet = output[0]
+            output = self.find_met("cpd00067", "e0")
+            if len(output) > 0:
+                exhmet = output[0]
+            if not hmet or not exhmet:
+                logger.warning("No H+ metabolite found in model")
+        stoich = {met: -1, exmet: 1}
+        if charge != 0 and hmet and exhmet:
+            stoich[hmet] = charge
+            stoich[exhmet] = -1 * charge
+        transport = Reaction(prefix + met.id)
+        transport.name = "Charge-neutral transport for " + met.name
+        transport.add_metabolites(stoich)
+        transport.annotation["sbo"] = "SBO:0000185"
+        transport.upper_bound = 0
+        transport.lower_bound = 0
+        if direction == ">" or direction == "=":
+            transport.upper_bound = 1000
+        if direction == "<" or direction == "=":
+            transport.lower_bound = -1000
+        self.model.add_reactions([transport])
+        self.add_exchanges_for_metabolites([exmet], 0, 1000)
+        return transport
+
+    def set_objective_from_phenotype(
+        self, phenotype, missing_transporters=None, create_missing_compounds=False
+    ):
+        if missing_transporters is None:
+            missing_transporters = []
+        if phenotype.type == "growth":
+            if "bio1" in self.model.reactions:
+                self.model.objective = "bio1"
+            else:
+                logger.critical(
+                    phenotype.id
+                    + ": growth phenotype but could not find biomass reaction!"
+                )
+                return None
+        if phenotype.type == "uptake" or phenotype.type == "excretion":
+            uptake = excretion = 0
+            if phenotype.type == "uptake":
+                uptake = 1000
+            else:
+                excretion = 1000
+            if len(phenotype.additional_compounds) == 0:
+                logger.critical(
+                    phenotype.id
+                    + ": can't set uptake or excretion objective without additional compounds specified!"
+                )
+                return None
+            first = True
+            for cpd in phenotype.additional_compounds:
+                exid = "EX_" + cpd + "_e0"
+                if exid not in self.model.reactions:
+                    exid = "EX_" + cpd + "_c0"
+                    if exid not in self.model.reactions:
+                        exmets = self.find_met(cpd, "c0")
+                        if len(exmets) == 0:
+                            if create_missing_compounds:
+                                exmets = [
+                                    Metabolite(
+                                        cpd + "_c0", name=cpd + "_c0", compartment="c0"
+                                    )
+                                ]
+                                self.model.add_metabolites(exmets)
+                            else:
+                                logger.warning(
+                                    phenotype.id
+                                    + ": could not find metabolite for "
+                                    + cpd
+                                )
+                                return None
+                        self.add_exchanges_for_metabolites(
+                            exmets, uptake=uptake, excretion=excretion
+                        )
+                        missing_transporters.append(cpd)
+                if first:
+                    self.model.objective = exid
+                    first = False
+                else:
+                    self.model.objective += exid
+            if phenotype.type == "excretion":
+                for reaction in self.model.reactions:
+                    if reaction.objective_coefficient != 0:
+                        reaction.objective_coefficient = (
+                            -1 * reaction.objective_coefficient
+                        )
+        self.model.objective.direction = "max"
+        return str(self.model.objective)
+
+    def assign_reliability_scores_to_reactions(self, active_reaction_sets=None):
+        """Assigns a reliability score to every model reaction which indicates how likely the reaction is to be accurate and to take place
+
+        Returns
+        -------
+        { reaction ID<string> : { reaction direction<string> : score<float> }  }
+        """
+        active_rxn_dictionary = {}
+        for item in active_reaction_sets or []:
+            for array in item:
+                if array[0] not in active_rxn_dictionary:
+                    active_rxn_dictionary[array[0]] = {}
+                if array[1] not in active_rxn_dictionary[array[0]]:
+                    active_rxn_dictionary[array[0]][array[1]] = 0
+                active_rxn_dictionary[array[0]][array[1]] += 1
+        # The base scores depend only on the model and the biochemistry, so they are
+        # computed once unless the model gains reactions; the active-set multipliers are
+        # applied fresh on every call
+        if self._base_reliability_scores is None or any(
+            rxn.id not in self._base_reliability_scores for rxn in self.model.reactions
+        ):
+            self._base_reliability_scores = {}
+            biochem = ModelSEEDBiochem.get()
+            for reaction in self.model.reactions:
+                # Pulling model reaction related data
+                transported_charge = 0
+                for met in reaction.metabolites:
+                    coef = reaction.metabolites[met]
+                    if met.id.split("_")[-1][0:1] == "e":
+                        transported_charge += coef * (met.charge or 0)
+                # Pulling ModelSEED Biochemistry related data
+                msid = MSModelUtil.reaction_msid(reaction)
+                if msid and msid != "rxn00000" and msid in biochem.reactions:
+                    # Penalizing for net transport of ions in the wrong direction
+                    forwardscore = 0
+                    reversescore = 0
+                    if transported_charge > 0:
+                        forwardscore += 50 * transported_charge
+                    if transported_charge < 0:
+                        reversescore += -50 * transported_charge
+                    basescore = 0
+                    msrxn = biochem.reactions.get_by_id(msid)
+                    # Penalizing for mass imbalance
+                    if msrxn.status[0:2] == "MI":
+                        basescore = 1000
+                    # Penalizing for charge imbalance
+                    if msrxn.status[0:2] == "CI":
+                        basescore = 800
+                    # Penalizing if no pathways TODO - cannot use this with ModelSEEDDatabase instead of ModelSEEDBiochem
+                    # if msrxn["pathways"] == None:
+                    #    basescore = 50
+                    # Penalizing if there is no deltaG
+                    if msrxn.delta_g == 10000000 or msrxn.delta_g == None:
+                        basescore = 200
+                    else:
+                        # Penalizing in the direction of infeasiblility
+                        if msrxn.delta_g <= -5:
+                            reversescore += 20
+                        if msrxn.delta_g <= -10:
+                            reversescore += 20
+                        if msrxn.delta_g >= 5:
+                            forwardscore += 20
+                        if msrxn.delta_g >= 10:
+                            forwardscore += 20
+                    # Penalizing reactions in direction of production of ATP
+                    for cpd in msrxn.metabolites:
+                        if cpd.id == "cpd00002":
+                            if msrxn.metabolites[cpd] < 0:
+                                reversescore += 100
+                            elif msrxn.metabolites[cpd] > 0:
+                                forwardscore += 100
+                        if cpd.inchi_key == None:
+                            basescore += 40
+                        if cpd.formula == None:
+                            basescore += 60
+                        if cpd.delta_g == 10000000 or cpd.delta_g == None:
+                            basescore += 20
+                    self._base_reliability_scores[reaction.id] = {}
+                    self._base_reliability_scores[reaction.id][">"] = (
+                        basescore + forwardscore
+                    )
+                    self._base_reliability_scores[reaction.id]["<"] = (
+                        basescore + reversescore
+                    )
+                elif (
+                    reaction.id[0:3] == "EX_"
+                    or reaction.id[0:3] == "SK_"
+                    or reaction.id[0:3] == "DM_"
+                    or reaction.id[0:3] == "bio"
+                ):
+                    self._base_reliability_scores[reaction.id] = {}
+                    self._base_reliability_scores[reaction.id][">"] = -10
+                    self._base_reliability_scores[reaction.id]["<"] = -10
+                else:
+                    self._base_reliability_scores[reaction.id] = {}
+                    self._base_reliability_scores[reaction.id][">"] = 1000
+                    self._base_reliability_scores[reaction.id]["<"] = 1000
+        # Each direction's score is multiplied by 1 + 0.1 per active reaction set using it
+        self.reliability_scores = {}
+        for rxn_id, base in self._base_reliability_scores.items():
+            counts = active_rxn_dictionary.get(rxn_id, {})
+            self.reliability_scores[rxn_id] = {
+                ">": base[">"] * (1 + 0.1 * counts.get(">", 0)),
+                "<": base["<"] * (1 + 0.1 * counts.get("<", 0)),
+            }
+        return self.reliability_scores
+
+    def is_core(self, rxn):
+        """Indicates if a specified reaction is a core reaction
+
+        The model's "core_reactions" attribute decides when it is set; otherwise the
+        core_rxns table does.
+
+        Parameters
+        ----------
+        rxn : Reaction | string
+            Reaction, or its ID including the compartment (e.g. "rxn00148_c0")
+
+        Returns
+        -------
+        bool
+        """
+        if not isinstance(rxn, str):
+            rxn = rxn.id
+        if "core_reactions" in self.get_attributes():
+            logger.debug("Using core reactions attribute!")
+            if rxn in self.get_attributes("core_reactions"):
+                return True
+            return False
+        elif rxn in core_rxns:
+            return True
+        return False
 
     #################################################################################
     # Functions related to utility functions
@@ -520,76 +1243,177 @@ class MSModelUtil:
     #################################################################################
     # Functions related to gapfilling of models
     #################################################################################
-    """Tests if every reaction in a given gapfilling solution is actually needed for growth
-        Optionally can remove unneeded reactions from the model AND the solution object.
-        Note, this code assumes the gapfilling solution is already integrated.
+    def convert_solution_to_list(self, solution):
+        """Converting solution to list format, which is easier to work with
+        Parameters
+        ----------
+        solution : dict
+            Specifies the reactions to be added to the model to implement the gapfilling solution
+        """
+        output = []
+        for label in ["new", "reversed"]:
+            for rxn_id in solution[label]:
+                output.append([rxn_id, solution[label][rxn_id], label])
+        return output
+
+    def find_item_in_solution(self, input_list, input, ignore_dir=False):
+        for item in input_list:
+            if input[0] == item[0] and input[1] == item[1]:
+                return True
+            elif ignore_dir and input[0] == item[0]:
+                return True
+        return False
+
+    def test_solution(
+        self,
+        solution,
+        targets=None,
+        medias=None,
+        thresholds=None,
+        remove_unneeded_reactions=False,
+        do_not_remove_list=None,
+        keep_changes=None,
+    ):
+        """Tests if every reaction in a gapfilling solution is needed to reach the target objective
+        in at least one condition. This code assumes the solution is already integrated.
+
+        A condition is one target, media and threshold, taken from the same position of the three
+        lists. Without targets the condition is read from the solution itself, and the call is
+        test_solution(solution, keep_changes=False).
 
         Parameters
         ----------
-        {"new":{string reaction_id: string direction},"reversed":{string reaction_id: string direction}} - solution
-            Data for gapfilling solution to be tested
-        bool - keep_changes
-            Set this bool to True to remove the unneeded reactions from the solution and model
+        solution : {"new":{string reaction_id: string direction},"reversed":{string reaction_id: string direction}}
+                   or list<[string reaction_id, string direction, string "new"|"reversed"]>
+            Gapfilling solution to be tested
+        targets : list<string>
+            Objective reaction of each condition
+        medias : list<MSMedia>
+            Media of each condition
+        thresholds : list<float>, default 0.1 for every condition
+            Minimum objective of each condition
+        remove_unneeded_reactions : bool
+            Close the unneeded directions in the model, and delete the reactions left with no
+            direction open. By default the model is returned as it was.
+        do_not_remove_list : list<[string reaction_id, string direction]>
+            Directions that are never closed, whether or not they are needed
+        keep_changes : bool
+            Only without targets: also delete the unneeded reactions from the solution, and leave
+            the condition's media and target applied to the model
+
         Returns
         -------
-        list<tuple<string - reaction id, string direction>>
+        list<[string reaction_id, string direction, string "new"|"reversed"]>
             List of unneeded reactions
-
-        Raises
-        ------
         """
+        if isinstance(targets, bool):  # test_solution(solution, True)
+            targets, keep_changes = None, targets
+        own_condition = targets is None
+        if own_condition:
+            targets = [solution["target"]]
+            medias = [solution["media"]]
+            thresholds = [solution["minobjective"]]
+            remove_unneeded_reactions = bool(keep_changes)
+        if thresholds is None:
+            thresholds = [0.1] * len(targets)
+        items = solution
+        if isinstance(solution, dict):
+            items = self.convert_solution_to_list(solution)
 
-    def test_solution(self, solution, keep_changes=False):
+        mediapkg = self.pkgmgr.getpkg("KBaseMediaPkg")
+        current_objective = self.model.objective
+        current_media = mediapkg.current_media
+        # Building a media rewrites the bounds of every exchange
+        exchange_bounds = {rxn: rxn.bounds for rxn in self.exchange_list()}
+        original_bounds = {}
         unneeded = []
-        removed_rxns = []
-        tempmodel = self.model
-        if not keep_changes:
-            tempmodel = cobra.io.json.from_json(cobra.io.json.to_json(self.model))
-        tempmodel.objective = solution["target"]
-        pkgmgr = MSPackageManager.get_pkg_mgr(tempmodel)
-        # The media must be applied before any knockout below, because building
-        # the media resets exchange bounds and would undo a knocked-out exchange
-        pkgmgr.getpkg("KBaseMediaPkg").build_package(solution["media"])
-        objective = tempmodel.slim_optimize()
-        logger.debug("Starting objective:" + str(objective))
-        types = ["new", "reversed"]
-        for key in types:
-            for rxn_id in solution[key]:
-                rxnobj = tempmodel.reactions.get_by_id(rxn_id)
-                original_bounds = rxnobj.bounds
-                # Knocking out the gapfilled direction entirely, including a
-                # lower (upper) bound that forces flux in that direction
-                if solution[key][rxn_id] == ">":
-                    rxnobj.bounds = (min(rxnobj.lower_bound, 0), 0)
-                else:
-                    rxnobj.bounds = (0, max(rxnobj.upper_bound, 0))
-                objective = tempmodel.slim_optimize()
-                if math.isnan(objective) or objective < solution["minobjective"]:
-                    logger.info(
-                        rxn_id
-                        + solution[key][rxn_id]
-                        + " needed:"
-                        + str(objective)
-                        + " with min obj:"
-                        + str(solution["minobjective"])
+
+        def knock_out(item):
+            # Closes the gapfilled direction entirely, including a lower (upper) bound
+            # that forces flux in that direction
+            rxnobj = self.model.reactions.get_by_id(item[0])
+            if item[1] == ">":
+                rxnobj.bounds = (min(rxnobj.lower_bound, 0), 0)
+            else:
+                rxnobj.bounds = (0, max(rxnobj.upper_bound, 0))
+            return rxnobj
+
+        def apply_condition(i):
+            mediapkg.build_package(medias[i])
+            self.model.objective = targets[i]
+            # The media has just reopened any exchange that was knocked out
+            for item in unneeded:
+                knock_out(item)
+
+        apply_condition(0)
+        closed = set()
+        for item in items:
+            rxnobj = self.model.reactions.get_by_id(item[0])
+            bounds = rxnobj.bounds
+            original_bounds.setdefault(rxnobj, bounds)
+            needed = False
+            always_closed = True
+            for i in range(len(targets)):
+                if len(targets) > 1:
+                    apply_condition(i)
+                knock_out(item)
+                always_closed = always_closed and rxnobj.bounds == (0, 0)
+                objective = self.model.slim_optimize()
+                # An infeasible knockout gives NaN, which compares False with everything
+                if math.isnan(objective) or objective < thresholds[i]:
+                    logger.debug(
+                        f"{item[0]}{item[1]} needed for {targets[i]} in {getattr(medias[i], 'id', None)}: "
+                        f"{objective} with min obj {thresholds[i]}"
                     )
-                    rxnobj.bounds = original_bounds
-                else:
-                    # Leaving the direction knocked out so later reactions are
-                    # tested for combinatorial effects. The reaction is only
-                    # deleted if no flux is left in either direction: an unneeded
-                    # reversal or an exchange the media opens the other way must
-                    # stay in the model
-                    if rxnobj.lower_bound == 0 and rxnobj.upper_bound == 0:
-                        removed_rxns.append(rxnobj)
-                    unneeded.append([rxn_id, solution[key][rxn_id], key])
-                    logger.info(
-                        rxn_id + solution[key][rxn_id] + " not needed:" + str(objective)
-                    )
-        if keep_changes:
-            tempmodel.remove_reactions(removed_rxns)
-            for items in unneeded:
-                del solution[items[2]][items[0]]
+                    needed = True
+                    rxnobj.bounds = bounds
+                    break
+            if not needed:
+                # The direction stays knocked out so that later reactions are tested for
+                # combinatorial effects
+                knock_out(item)
+                unneeded.append(list(item[0:3]))
+                if always_closed:
+                    closed.add(rxnobj)
+                logger.debug(f"{item[0]}{item[1]} not needed")
+
+        # Restoring the model: first the media, because it sets exchange bounds
+        if not (own_condition and keep_changes):
+            if current_media:
+                mediapkg.build_package(current_media)
+            else:
+                mediapkg.current_media = None
+                for rxnobj, bounds in exchange_bounds.items():
+                    rxnobj.bounds = bounds
+            self.model.objective = current_objective
+        do_not_remove_list = do_not_remove_list or []
+        removed = [
+            item
+            for item in unneeded
+            if remove_unneeded_reactions
+            and not self.find_item_in_solution(do_not_remove_list, item)
+        ]
+        exchanges = set(exchange_bounds)
+        for rxnobj, bounds in original_bounds.items():
+            if rxnobj not in exchanges:
+                rxnobj.bounds = bounds
+        for item in removed:
+            knock_out(item)
+        # A reaction is only deleted if no flux is left in either direction: an unneeded
+        # reversal, or an exchange a media opens the other way, must stay in the model
+        deleted = {
+            self.model.reactions.get_by_id(item[0])
+            for item in removed
+            if not self.find_item_in_solution(do_not_remove_list, item, ignore_dir=True)
+        }
+        deleted = [
+            rxnobj for rxnobj in deleted if rxnobj in closed and rxnobj.bounds == (0, 0)
+        ]
+        if deleted:
+            self.model.remove_reactions(deleted)
+        if own_condition and keep_changes:
+            for item in unneeded:
+                del solution[item[2]][item[0]]
         return unneeded
 
     def add_gapfilling(self, solution):
@@ -676,10 +1500,8 @@ class MSModelUtil:
         else:
             pkgmgr = MSPackageManager.get_pkg_mgr(model)
         model.objective = condition["objective"]
-        if condition["is_max_threshold"]:
-            model.objective.direction = "max"
-        else:
-            model.objective.direction = "min"
+        # Both kinds of threshold are tests on the highest objective the model can reach
+        model.objective.direction = "max"
         pkgmgr.getpkg("KBaseMediaPkg").build_package(condition["media"])
 
     def test_single_condition(self, condition, apply_condition=True, model=None):
@@ -705,7 +1527,6 @@ class MSModelUtil:
         if model is None:
             model = self.model
         if apply_condition:
-            print("applying - bad")
             self.apply_test_condition(condition, model)
         new_objective = model.slim_optimize()
         value = new_objective
@@ -763,13 +1584,49 @@ class MSModelUtil:
                 return False
         return True
 
-    def linear_expansion_test(self, reaction_list, condition, currmodel):
+    def _knock_out_failed_item(self, item, condition, currmodel, positive_growth):
+        """Closes the direction of an expansion test item that fails a condition
+
+        If the model then fails one of the positive growth conditions, the direction is opened
+        again and the item is saved as self.breaking_item, which ends the expansion test.
+
+        Returns
+        -------
+        boolean
+            True if the direction was closed, False if growth depends on it
+        """
+        score = self.score
+        rxn, direction = item[0], item[1]
+        attribute = "upper_bound" if direction == ">" else "lower_bound"
+        original_bound = getattr(rxn, attribute)
+        setattr(rxn, attribute, 0)
+        if positive_growth:
+            grows = all(
+                self.test_single_condition(growth, True, currmodel)
+                for growth in positive_growth
+            )
+            # Returning to the condition being tested
+            self.apply_test_condition(condition, currmodel)
+            if not grows:
+                logger.debug(f"Growth depends on failing item: {rxn.id}{direction}")
+                setattr(rxn, attribute, original_bound)
+                self.breaking_item = item
+                return False
+        item.append(original_bound)
+        item.append(score)
+        return True
+
+    def linear_expansion_test(
+        self, reaction_list, condition, currmodel, positive_growth=None
+    ):
         """Tests addition of reactions one at a time
 
         Parameters
         ----------
         reaction_list : list<[obj reaction,{>|>}]>
             List of reactions and directions to test for addition in the model (should already be in model)
+        positive_growth : list<dict>
+            Conditions that must still pass once a reaction is filtered
 
         Returns
         -------
@@ -793,30 +1650,24 @@ class MSModelUtil:
                 original_bound.append(item[0].lower_bound)
                 item[0].lower_bound = 0
         # Now restore reactions one at a time
-        count = 0
-        for item in reaction_list:
+        for count, item in enumerate(reaction_list):
             if item[1] == ">":
                 item[0].upper_bound = original_bound[count]
-                if not self.test_single_condition(condition, False, currmodel):
-                    # logger.debug(item[0].id+":"+item[1])
-                    item[0].upper_bound = 0
-                    if item not in filtered_list:
-                        item.append(original_bound[count])
-                        item.append(self.score)
-                        filtered_list.append(item)
             else:
                 item[0].lower_bound = original_bound[count]
-                if not self.test_single_condition(condition, False, currmodel):
-                    # logger.debug(item[0].id+":"+item[1])
-                    item[0].lower_bound = 0
-                    if item not in filtered_list:
-                        item.append(original_bound[count])
-                        item.append(self.score)
-                        filtered_list.append(item)
-            count += 1
+            # Once a breaking item is found the remaining reactions are only restored
+            if self.breaking_item is None and not self.test_single_condition(
+                condition, False, currmodel
+            ):
+                if self._knock_out_failed_item(
+                    item, condition, currmodel, positive_growth
+                ):
+                    filtered_list.append(item)
         return filtered_list
 
-    def binary_expansion_test(self, reaction_list, condition, currmodel, depth=0):
+    def binary_expansion_test(
+        self, reaction_list, condition, currmodel, depth=0, positive_growth=None
+    ):
         """Conducts a binary search for bad reaction combinations
         Parameters
         ----------
@@ -824,6 +1675,8 @@ class MSModelUtil:
             List of reactions and directions to test for addition in the model (should already be in model)
         condition_list : list<dict>
             Specifies set of conditions to be tested with media, objective, is_max_threshold, threshold.
+        positive_growth : list<dict>
+            Conditions that must still pass once a reaction is filtered
 
         Returns
         -------
@@ -840,14 +1693,10 @@ class MSModelUtil:
             return []
         # Check if input list contains only one reaction:
         if len(reaction_list) == 1:
-            if reaction_list[0][1] == ">":
-                reaction_list[0].append(reaction_list[0][0].upper_bound)
-                reaction_list[0][0].upper_bound = 0
-            else:
-                reaction_list[0].append(reaction_list[0][0].lower_bound)
-                reaction_list[0][0].lower_bound = 0
-            reaction_list[0].append(self.score)
-            filtered_list.append(reaction_list[0])
+            if self._knock_out_failed_item(
+                reaction_list[0], condition, currmodel, positive_growth
+            ):
+                filtered_list.append(reaction_list[0])
             return filtered_list
         # Break reaction list into two
         original_bound = []
@@ -868,7 +1717,7 @@ class MSModelUtil:
                     item[0].lower_bound = 0
         # Submitting first half of reactions for testing
         new_filter = self.binary_expansion_test(
-            sub_lists[0], condition, currmodel, newdepth
+            sub_lists[0], condition, currmodel, newdepth, positive_growth
         )
         for item in new_filter:
             filtered_list.append(item)
@@ -879,12 +1728,31 @@ class MSModelUtil:
                     item[0].upper_bound = original_bound[i]
                 else:
                     item[0].lower_bound = original_bound[i]
+        if self.breaking_item is not None:
+            return filtered_list
         new_filter = self.binary_expansion_test(
-            sub_lists[1], condition, currmodel, newdepth
+            sub_lists[1], condition, currmodel, newdepth, positive_growth
         )
         for item in new_filter:
             filtered_list.append(item)
         return filtered_list
+
+    def check_if_solution_exists(self, reaction_list, condition, model):
+        original_bound = []
+        for i, item in enumerate(reaction_list):
+            if item[1] == ">":
+                original_bound.append(item[0].upper_bound)
+                item[0].upper_bound = 0
+            else:
+                original_bound.append(item[0].lower_bound)
+                item[0].lower_bound = 0
+        result = self.test_single_condition(condition, model=model)
+        for i, item in enumerate(reaction_list):
+            if item[1] == ">":
+                item[0].upper_bound = original_bound[i]
+            else:
+                item[0].lower_bound = original_bound[i]
+        return result
 
     def reaction_expansion_test(
         self,
@@ -892,6 +1760,9 @@ class MSModelUtil:
         condition_list,
         binary_search=True,
         attribute_label="gf_filter",
+        positive_growth=None,
+        resort_by_score=True,
+        active_reaction_sets=None,
     ):
         """Adds reactions in reaction list one by one and appplies tests, filtering reactions that fail
 
@@ -901,38 +1772,92 @@ class MSModelUtil:
             List of reactions and directions to test for addition in the model (should already be in model)
         condition_list : list<dict>
             Specifies set of conditions to be tested with media, objective, is_max_threshold, threshold.
+        binary_search : bool
+            Bisect the reaction list rather than testing its reactions one at a time
+        attribute_label : string
+            Model attribute the filtered reactions are saved in
+        positive_growth : list<dict>
+            Conditions that must still pass once a reaction is filtered. A reaction these conditions
+            depend on is kept, and the search is repeated without it.
+        resort_by_score : bool
+            Test the reactions in order of assign_reliability_scores_to_reactions, so that of the
+            reactions that fail a test together the least reliable one is filtered. Needs the
+            ModelSEED database; without it the reactions are tested in the order given.
+        active_reaction_sets : list<list<[string reaction_id, string direction]>>
+            Passed to assign_reliability_scores_to_reactions
 
         Returns
         -------
         list<[obj reaction,{>|>}]>
-            List of reactions and directions filtered because they fail tests when in the model
+            List of reactions and directions filtered because they fail tests when in the model, or
+            None if a condition fails even with every reaction in the list blocked
 
         Raises
         ------
         """
         logger.debug(f"Expansion started! Binary = {binary_search}")
         filtered_list = []
+        if resort_by_score:
+            try:
+                scores = self.assign_reliability_scores_to_reactions(
+                    active_reaction_sets=active_reaction_sets
+                )
+                reaction_list = sorted(
+                    reaction_list, key=lambda item: scores[item[0].id][item[1]]
+                )
+            except OSError as e:
+                logger.warning(
+                    f"ModelSEED database not found, so reactions are tested in the order given: {e}"
+                )
         for condition in condition_list:
             logger.debug(f"testing condition {condition}")
             currmodel = self.model
             tic = time.perf_counter()
             new_filtered = []
             with currmodel:
-                self.apply_test_condition(condition)
+                if not self.check_if_solution_exists(
+                    reaction_list, condition, currmodel
+                ):
+                    logger.debug(
+                        f"No solution passes the tests for condition {condition['media'].id}"
+                    )
+                    return None
+                search = self.linear_expansion_test
                 if binary_search:
-                    new_filtered = self.binary_expansion_test(
-                        reaction_list, condition, currmodel
+                    search = self.binary_expansion_test
+                candidates = reaction_list
+                done = False
+                while not done:
+                    self.breaking_item = None
+                    new_filtered.extend(
+                        search(
+                            candidates,
+                            condition,
+                            currmodel,
+                            positive_growth=positive_growth,
+                        )
                     )
-                    for item in new_filtered:
-                        if item not in filtered_list:
-                            filtered_list.append(item)
-                else:
-                    new_filtered = self.linear_expansion_test(
-                        reaction_list, condition, currmodel
-                    )
-                    for item in new_filtered:
-                        if item not in filtered_list:
-                            filtered_list.append(item)
+                    done = self.breaking_item is None
+                    if not done:
+                        # Growth depends on this item, so it is kept and the search is
+                        # repeated for another way to pass the condition
+                        candidates = [
+                            item
+                            for item in candidates
+                            if item is not self.breaking_item
+                            and not any(item is other for other in new_filtered)
+                        ]
+                        if not self.check_if_solution_exists(
+                            candidates, condition, currmodel
+                        ):
+                            logger.debug(
+                                "No solution passes the tests while retaining "
+                                + self.breaking_item[0].id
+                            )
+                            return None
+                for item in new_filtered:
+                    if item not in filtered_list:
+                        filtered_list.append(item)
             # Restoring knockout of newly filtered reactions, which expire after exiting the "with" block above
             for item in new_filtered:
                 if item[1] == ">":
@@ -987,6 +1912,175 @@ class MSModelUtil:
                             condition["threshold"]
                         ][item[0].id][item[1]] = item[2]
         return filtered_list
+
+    #################################################################################
+    # Functions for reaction set analysis
+    #################################################################################
+    def analyze_minimal_reaction_set(
+        self,
+        solution,
+        label,
+        print_output=True,
+        output_dir="nboutput/rxn_analysis",
+    ):
+        """Systematically exploring alternative options for each reaction in an input minimal reaction set
+
+        Each active reaction is blocked in turn, and the model is solved for the fewest
+        new fluxes that replace it. The model must already carry the constraint that
+        makes the set necessary (e.g. a lower bound on biomass). Reactions whose bounds
+        force a flux are not tested. Bounds and objective are restored afterwards.
+
+        Parameters
+        ----------
+        solution : cobra.Solution
+            Solution whose active reactions are the set to analyze
+        label : string
+            Prefix for the name of the CSV file
+        print_output : bool
+            Writes <output_dir>/<label>-min_rxn_set_analysis.csv if true
+        output_dir : string
+            Directory for the CSV file, created if missing
+
+        Returns
+        -------
+        { reaction ID<string> : [direction<string>, [result<dict>]] }
+            result has the reaction's "flux", "score" and "core" status, "failed" (True if
+            the model is infeasible without it), "alternatives" ([reaction, direction]
+            pairs that replace it) and "coupled" (set members that stop carrying flux)
+        """
+        # Determining reaction set as the set of currently active reactions in the input solution
+        reaction_set = []
+        output = {}
+        original_objective = self.model.objective
+        minimal_deviation_objective = self.model.problem.Objective(0, direction="min")
+        initial_zero_reactions = {}
+        obj_coef = dict()
+        scores = self.assign_reliability_scores_to_reactions()
+        for rxn in self.model.reactions:
+            if abs(solution.fluxes[rxn.id]) < 0.000000001:
+                initial_zero_reactions[rxn.id] = {">": True, "<": True}
+                obj_coef[rxn.forward_variable] = 1
+                obj_coef[rxn.reverse_variable] = 1
+            elif solution.fluxes[rxn.id] > 0.000000001 and rxn.lower_bound <= 0:
+                output[rxn.id] = [">", []]
+                reaction_set.append(
+                    [
+                        rxn,
+                        ">",
+                        solution.fluxes[rxn.id],
+                        scores[rxn.id][">"],
+                        self.is_core(rxn),
+                    ]
+                )
+                initial_zero_reactions[rxn.id] = {"<": True}
+                obj_coef[rxn.reverse_variable] = 1
+            elif solution.fluxes[rxn.id] < -0.000000001 and rxn.upper_bound >= 0:
+                output[rxn.id] = ["<", []]
+                reaction_set.append(
+                    [
+                        rxn,
+                        "<",
+                        solution.fluxes[rxn.id],
+                        scores[rxn.id]["<"],
+                        self.is_core(rxn),
+                    ]
+                )
+                initial_zero_reactions[rxn.id] = {">": True}
+                obj_coef[rxn.forward_variable] = 1
+        self.model.objective = minimal_deviation_objective
+        minimal_deviation_objective.set_linear_coefficients(obj_coef)
+        # Knocking reactions out one at a time and checking for alternative options
+        for item in reaction_set:
+            original_bound = None
+            if item[1] == ">":
+                original_bound = item[0].upper_bound
+                item[0].upper_bound = 0
+            else:
+                original_bound = item[0].lower_bound
+                item[0].lower_bound = 0
+            new_solution = self.model.optimize()
+            result = {
+                "alternatives": [],
+                "coupled": [],
+                "failed": False,
+                "flux": item[2],
+                "score": item[3],
+                "core": item[4],
+            }
+            output[item[0].id][1].append(result)
+            if new_solution.status == "optimal":
+                for secitem in reaction_set:
+                    if secitem != item:
+                        if abs(new_solution.fluxes[secitem[0].id]) < 0.000000001:
+                            result["coupled"].append(secitem)
+                for rxn in self.model.reactions:
+                    if (
+                        rxn.id in initial_zero_reactions
+                        and abs(new_solution.fluxes[rxn.id]) > 0.000000001
+                    ):
+                        if (
+                            new_solution.fluxes[rxn.id] > 0.000000001
+                            and ">" in initial_zero_reactions[rxn.id]
+                        ):
+                            result["alternatives"].append([rxn, ">"])
+                        elif (
+                            new_solution.fluxes[rxn.id] < -0.000000001
+                            and "<" in initial_zero_reactions[rxn.id]
+                        ):
+                            result["alternatives"].append([rxn, "<"])
+            else:
+                result["failed"] = True
+            if original_bound != None:
+                if item[1] == ">":
+                    item[0].upper_bound = original_bound
+                else:
+                    item[0].lower_bound = original_bound
+
+        self.model.objective = original_objective
+        # Printing output if requested
+        if print_output:
+            records = []
+            for rxnid in output:
+                item = output[rxnid]
+                record = {
+                    "id": rxnid,
+                    "direction": item[0],
+                    "flux": item[1][0]["flux"],
+                    "score": item[1][0]["score"],
+                    "core": item[1][0]["core"],
+                    "equation": self.model.reactions.get_by_id(
+                        rxnid
+                    ).build_reaction_string(use_metabolite_names=True),
+                    "coupled": "",
+                    "alternatives": "",
+                    "failed": item[1][0]["failed"],
+                }
+                for subitem in item[1][0]["alternatives"]:
+                    if len(record["alternatives"]):
+                        record["alternatives"] += ";"
+                    record["alternatives"] += (
+                        subitem[1]
+                        + subitem[0].id
+                        + ":"
+                        + subitem[0].build_reaction_string(use_metabolite_names=True)
+                    )
+                for subitem in item[1][0]["coupled"]:
+                    if len(record["coupled"]):
+                        record["coupled"] += ";"
+                    record["coupled"] += (
+                        subitem[1]
+                        + subitem[0].id
+                        + ":"
+                        + subitem[0].build_reaction_string(use_metabolite_names=True)
+                    )
+                records.append(record)
+            df = pd.DataFrame.from_records(records)
+            os.makedirs(output_dir, exist_ok=True)
+            df.to_csv(
+                os.path.join(output_dir, label + "-min_rxn_set_analysis.csv"),
+                index=False,
+            )
+        return output
 
     #################################################################################
     # Functions related to biomass sensitivity analysis
