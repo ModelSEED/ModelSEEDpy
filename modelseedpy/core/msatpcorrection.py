@@ -30,24 +30,39 @@ min_gap = {
 }
 
 default_threshold_multipiers = {
+    "Pyr": 2,
     "Glc": 2,
     "default": 1.2,
 }
 
 
 def load_default_medias(default_media_path=None, default_min_obj=0.01):
+    """Reads a file of ATP test media
+
+    Parameters
+    ----------
+    default_media_path : string
+        TSV file with one row per exchange and one column per media (default: data/atp_medias.tsv).
+        Columns called "name" or "msid" are ignored
+    default_min_obj : double
+        Minimum ATP production for the media that are not in min_gap
+
+    Returns
+    -------
+    [[MSMedia, double]]
+        The media, each with its minimum ATP production
+    """
     if default_media_path is None:
         import os.path as _path
         import modelseedpy
 
         current_file_path = _path.dirname(modelseedpy.__file__)
         default_media_path = f"{current_file_path}/data/atp_medias.tsv"
-        # current_file_path = _path.dirname(_path.abspath(__file__))
-        # default_media_path = f"{current_file_path}/../data/atp_medias.tsv"
     atp_medias = []
-    filename = default_media_path
-    medias = pd.read_csv(filename, sep="\t", index_col=0).to_dict()
+    medias = pd.read_csv(default_media_path, sep="\t", index_col=0).to_dict()
     for media_id in medias:
+        if media_id in ("name", "msid"):
+            continue
         media_d = {}
         for exchange, v in medias[media_id].items():
             if v > 0:
@@ -83,9 +98,9 @@ class MSATPCorrection:
         """
         :param model:
         :param core_template:
-        :param atp_medias: list<MSMedia> : list of additional medias to test
+        :param atp_medias: list<MSMedia> : list of additional medias to test, each a media or a [media, minimum ATP production] pair
         :param load_default_medias: Bool : load default media set
-        :param forced_media: list<string> : name of medias in which ATP production should be forced
+        :param forced_media: list<string> : IDs of medias to select however much gapfilling they need
         :param compartment: string : ID of compartment to test ATP in
         :param max_gapfilling: string : maximum gapfilling allowed in accepted media
         :param gapfilling_delta: string : difference between lowest gapfilling and current gapfilling where media will be accepted
@@ -110,22 +125,9 @@ class MSATPCorrection:
 
         self.media_hash = {}
         self.atp_medias = []
-
         if load_default_medias:
-            self.atp_medias = load_default_medias(default_media_path)
-            # self.load_default_medias(default_media_path)
-
-        media_ids = set()
-        for media_or_list in atp_medias:
-            media = (
-                media_or_list[0] if isinstance(media_or_list, list) else media_or_list
-            )
-            min_obj = media_or_list[1] if isinstance(media_or_list, list) else 0.01
-            if media.id in media_ids:
-                raise ValueError("media ids not unique")
-            media_ids.add(media.id)
-            self.atp_medias.append((media, min_obj))
-            self.media_hash[media.id] = media
+            self.load_default_medias(default_media_path)
+        self.add_atp_medias(atp_medias or [])
         if "empty" not in self.media_hash:
             media = MSMedia.from_dict({})
             media.id = "empty"
@@ -147,11 +149,7 @@ class MSATPCorrection:
         else:
             self.coretemplate = core_template
 
-        self.msgapfill = MSGapfill(
-            self.modelutl,
-            default_gapfill_templates=[core_template],
-            default_target=self.atp_hydrolysis.id,
-        )
+        self._msgapfill = None
         # These should stay as None until atp correction is actually run
         self.cumulative_core_gapfilling = None
         self.selected_media = None
@@ -163,32 +161,51 @@ class MSATPCorrection:
         self.lp_filename = None
         self.multiplier = 1.2
 
+    @property
+    def msgapfill(self):
+        """MSGapfill : created when first used, because building the gapfilling model is slow"""
+        if self._msgapfill is None:
+            self._msgapfill = MSGapfill(
+                self.modelutl,
+                default_gapfill_templates=[self.coretemplate],
+                default_target=self.atp_hydrolysis.id,
+            )
+        return self._msgapfill
+
     def load_default_template(self):
         self.coretemplate = MSTemplateBuilder.from_dict(
             get_template("template_core"), None
         ).build()
 
     def load_default_medias(self, default_media_path=None, min_obj=0.01):
-        if default_media_path is None:
-            import os.path as _path
+        """Adds the media in a file to the media to test: see the load_default_medias function"""
+        self.add_atp_medias(load_default_medias(default_media_path, min_obj))
 
-            current_file_path = _path.dirname(_path.abspath(__file__))
-            default_media_path = f"{current_file_path}/../data/atp_medias.tsv"
-        filename = default_media_path
-        medias = pd.read_csv(filename, sep="\t", index_col=0).to_dict()
-        for media_id in medias:
-            media_d = {}
-            for exchange, v in medias[media_id].items():
-                if v > 0:
-                    k = exchange.split("_")[1]
-                    media_d[k] = v
-            media_d["cpd00001"] = 1000
-            media_d["cpd00067"] = 1000
-            media = MSMedia.from_dict(media_d)
-            media.id = media_id
-            media.name = media_id
+    def add_atp_medias(self, atp_medias, min_obj=0.01):
+        """Adds media to the media to test
 
-            self.atp_medias.append((media, min_gap.get(media_id, min_obj)))
+        Parameters
+        ----------
+        atp_medias : list
+            Each item is a MSMedia or a [MSMedia, minimum ATP production] pair
+        min_obj : double
+            Minimum ATP production for the media without one
+
+        Raises
+        ------
+        ValueError
+            If there already is a media with the same ID
+        """
+        media_ids = {media.id for media, _ in self.atp_medias}
+        for item in atp_medias:
+            media, media_min_obj = (
+                item if isinstance(item, (list, tuple)) else (item, min_obj)
+            )
+            if media.id in media_ids:
+                raise ValueError(f"media ids not unique: {media.id}")
+            media_ids.add(media.id)
+            self.atp_medias.append((media, media_min_obj))
+            self.media_hash[media.id] = media
 
     @staticmethod
     def find_reaction_in_template(model_reaction, template, compartment):
@@ -288,11 +305,12 @@ class MSATPCorrection:
                 gfrxn.lower_bound = 0
                 gfrxn.upper_bound = 0
 
-    def evaluate_growth_media(self):
+    def evaluate_growth_media(self, no_gapfilling=False):
         """
         Determines how much gap filling each input test media requires to make ATP
 
-        :return:
+        :param no_gapfilling: Bool : only find the media in which the core model already makes ATP
+        :return: dict<string, float> : ATP production of the core model in each media
         """
         self.disable_noncore_reactions()
         self.media_gapfill_stats = {}
@@ -332,16 +350,17 @@ class MSATPCorrection:
                     self.media_gapfill_stats[media] = {"reversed": {}, "new": {}}
 
             # Now running gapfilling on all conditions where initially there was no growth
-            all_solutions = self.msgapfill.run_multi_gapfill(
-                media_list,
-                self.atp_hydrolysis.id,
-                min_objectives,
-                check_for_growth=False,
-            )
+            if not no_gapfilling:
+                all_solutions = self.msgapfill.run_multi_gapfill(
+                    media_list,
+                    self.atp_hydrolysis.id,
+                    min_objectives,
+                    check_for_growth=False,
+                )
 
-            # Adding the new solutions to the media gapfill stats
-            for media in all_solutions:
-                self.media_gapfill_stats[media] = all_solutions[media]
+                # Adding the new solutions to the media gapfill stats
+                for media in all_solutions:
+                    self.media_gapfill_stats[media] = all_solutions[media]
 
         if MSATPCorrection.DEBUG:
             export_data = {}
@@ -393,15 +412,25 @@ class MSATPCorrection:
         logger.info(f"max_gapfilling: {self.max_gapfilling}, best_score: {best_score}")
 
         for media in self.media_gapfill_stats:
-            if atp_att["core_atp_gapfilling"][media.id][
-                "score"
-            ] <= self.max_gapfilling and atp_att["core_atp_gapfilling"][media.id][
-                "score"
-            ] <= (
-                best_score + self.gapfilling_delta
+            media_stats = atp_att["core_atp_gapfilling"][media.id]
+            if media_stats.get("failed"):
+                # A test on this media would only pass if the model made no ATP
+                if media in self.forced_media:
+                    logger.warning(
+                        "Forced media %s not selected: gapfilling cannot make ATP in it",
+                        media.id,
+                    )
+            elif media in self.forced_media or (
+                media_stats["score"] <= self.max_gapfilling
+                and media_stats["score"] <= best_score + self.gapfilling_delta
             ):
                 self.selected_media.append(media)
                 atp_att["selected_media"][media.id] = 0
+
+        if not self.selected_media:
+            logger.warning(
+                "No ATP test media selected - only the empty media test will be applied!"
+            )
 
         self.modelutl.save_attributes(atp_att, "ATP_analysis")
 
@@ -482,6 +511,15 @@ class MSATPCorrection:
                 self.model.remove_reactions([item[0]])
         # Restoring other compartment reactions but not the core because this would undo reaction filtering
         self.restore_noncore_reactions(noncore=False, othercompartment=True)
+        # Saving which reactions are core, for MSModelUtil.is_core
+        core_reactions = []
+        for reaction in self.model.reactions:
+            template_reaction = self.find_reaction_in_template(
+                reaction, self.coretemplate, self.compartment[0:1]
+            )
+            if template_reaction is not None:
+                core_reactions.append(reaction.id)
+        self.modelutl.save_attributes(core_reactions, "core_reactions")
 
     def restore_noncore_reactions(self, noncore=True, othercompartment=True):
         """
@@ -508,13 +546,17 @@ class MSATPCorrection:
                     reaction.lower_bound = self.original_bounds[reaction.id][0]
                     reaction.upper_bound = self.original_bounds[reaction.id][1]
 
-    def build_tests(self, multiplier_hash_override={}):
+    def build_tests(self, multiplier_hash_override=None):
         """Build tests based on ATP media evaluations
+
+        If the media have not been evaluated yet, the media in which the core model makes ATP
+        without gapfilling are used, and no reactions are added or filtered.
 
         Parameters
         ----------
-        multiplier : float
-            Override for multiplier to ATP threshold dictating when tests will pass and fail
+        multiplier_hash_override : {string : float}
+            Overrides, by media ID or "default", for the multipliers that turn the ATP production
+            into the test threshold
 
         Returns
         -------
@@ -524,10 +566,20 @@ class MSATPCorrection:
         Raises
         ------
         """
+        # An empty list means that no media qualified. Evaluating again in that case would restore
+        # the bounds of the reactions that expand_model_to_genome_scale filtered.
+        if self.selected_media is None:
+            logger.warning(
+                "ATP media not evaluated yet - evaluating them without gapfilling"
+            )
+            self.evaluate_growth_media(no_gapfilling=True)
+            self.determine_growth_media()
+            self.restore_noncore_reactions()
         # Applying threshold multiplier
-        for key in default_threshold_multipiers:
-            if key not in multiplier_hash_override:
-                multiplier_hash_override[key] = default_threshold_multipiers[key]
+        multiplier_hash_override = {
+            **default_threshold_multipiers,
+            **(multiplier_hash_override or {}),
+        }
         # Initialzing atp test attributes
         atp_att = self.modelutl.get_attributes(
             "ATP_analysis",
@@ -573,7 +625,7 @@ class MSATPCorrection:
             )
             atp_att["selected_media"][media.id] = obj_value
             atp_att["tests"][media.id] = {
-                "threshold": multiplier * obj_value,
+                "threshold": threshold,
                 "objective": self.atp_hydrolysis.id,
             }
         # Saving test attributes to the model

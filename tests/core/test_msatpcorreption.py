@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
+import logging
 import os
 import pytest
 import json
 import cobra
 from modelseedpy.core.mstemplate import MSTemplateBuilder
 from modelseedpy import MSATPCorrection, MSMedia
+from modelseedpy.core.msatpcorrection import load_default_medias
 
 
 @pytest.fixture
@@ -296,3 +298,152 @@ def test_ms_atp_correction_and_gap_fill1(
     gap_fill.integrate_gapfill_solution(result)
 
     # TODO: add some model testing assertion
+
+
+def _atp_correction(model, template, atp_medias=None, **kwargs):
+    kwargs.setdefault("load_default_medias", False)
+    return MSATPCorrection(
+        model, template, atp_medias, atp_hydrolysis_id="ATPM_c0", **kwargs
+    )
+
+
+def test_default_medias_are_loaded(get_model, template, media_glucose_aerobic):
+    atp_correction = MSATPCorrection(
+        get_model(), template, [media_glucose_aerobic], atp_hydrolysis_id="ATPM_c0"
+    )
+    medias = {media.id: min_obj for media, min_obj in atp_correction.atp_medias}
+    assert len(medias) == 55  # 54 in the file, and glc/o2
+    assert medias["Glc.O2"] == 5
+    assert medias["Glc"] == 0.01
+    assert medias["glc/o2"] == 0.01
+    assert set(atp_correction.media_hash) == set(medias)
+
+
+def test_atp_correction_static_method(get_model, template, monkeypatch):
+    monkeypatch.setattr(MSATPCorrection, "run_atp_correction", lambda self: self)
+    atp_correction = MSATPCorrection.atp_correction(
+        get_model(), template, atp_objective="ATPM_c0"
+    )
+    assert len(atp_correction.atp_medias) == 54
+
+
+def test_media_file_name_columns_are_ignored(tmp_path):
+    path = tmp_path / "medias.tsv"
+    path.write_text("seed\tA\tname\nEX_cpd00027_e0\t1\tglucose\n")
+    ((media, min_obj),) = load_default_medias(str(path), default_min_obj=0.5)
+    assert media.id == "A"
+    assert min_obj == 0.5
+    assert {c.id for c in media.mediacompounds} == {"cpd00027", "cpd00001", "cpd00067"}
+
+
+def test_media_pairs_and_duplicate_ids(
+    get_model, template, media_glucose_aerobic, media_acetate_aerobic
+):
+    atp_correction = _atp_correction(
+        get_model(), template, [[media_glucose_aerobic, 3], (media_acetate_aerobic, 2)]
+    )
+    assert atp_correction.atp_medias == [
+        (media_glucose_aerobic, 3),
+        (media_acetate_aerobic, 2),
+    ]
+    with pytest.raises(ValueError, match="glc/o2"):
+        atp_correction.add_atp_medias([media_glucose_aerobic])
+
+
+def test_forced_media_is_selected(get_model, template, media_all_aerobic):
+    # Glucose needs one reaction and acetate three, so only glucose qualifies
+    model = get_model(["GLCpts_c0", "NADH16_c0", "CYTBD_c0", "O2t_c0"])
+    atp_correction = _atp_correction(
+        model, template, media_all_aerobic, forced_media=["ac/o2"]
+    )
+    tests = atp_correction.run_atp_correction()
+    assert [test["media"].id for test in tests] == ["empty", "glc/o2", "ac/o2"]
+    for rxn_id in ["GLCpts_c0", "NADH16_c0", "CYTBD_c0", "O2t_c0"]:
+        assert rxn_id in model.reactions
+
+
+@pytest.mark.parametrize("max_gapfilling", [None, 10])
+def test_media_without_solution_is_never_selected(
+    get_model, template, caplog, max_gapfilling
+):
+    # Nothing can make ATP from water, so a test on it could only require zero ATP
+    media = MSMedia.from_dict({"h2o": 1000})
+    media.id = "water"
+    atp_correction = _atp_correction(
+        get_model(),
+        template,
+        [media],
+        max_gapfilling=max_gapfilling,
+        forced_media=["water"],
+    )
+    atp_correction.evaluate_growth_media()
+    with caplog.at_level(logging.WARNING, logger="modelseedpy.core.msatpcorrection"):
+        atp_correction.determine_growth_media()
+    assert atp_correction.selected_media == []
+    assert "Forced media water not selected" in caplog.text
+    assert "No ATP test media selected" in caplog.text
+
+
+def test_build_tests_keeps_the_expansion_filter_when_no_media_is_selected(
+    get_model_with_infinite_atp_loop, template, media_glucose_aerobic
+):
+    # K+ transport forms an ATP-producing loop, which the filter opens by blocking Ktex_c0
+    model = get_model_with_infinite_atp_loop()
+    atp_correction = _atp_correction(
+        model, template, [media_glucose_aerobic], max_gapfilling=-1
+    )
+    tests = atp_correction.run_atp_correction()
+    assert atp_correction.selected_media == []
+    assert [test["media"].id for test in tests] == ["empty"]
+    assert [item[:2] for item in atp_correction.filtered_noncore] == [
+        [model.reactions.Ktex_c0, ">"]
+    ]
+    assert model.reactions.Ktex_c0.bounds == (-1000, 0)
+
+
+def test_build_tests_evaluates_media_if_needed(
+    get_model, template, media_glucose_aerobic
+):
+    model = get_model()
+    bounds = {r.id: r.bounds for r in model.reactions if not r.boundary}
+    atp_correction = _atp_correction(model, template, [media_glucose_aerobic])
+    assert atp_correction.selected_media is None
+    tests = atp_correction.build_tests()
+    assert [test["media"].id for test in tests] == ["empty", "glc/o2"]
+    assert bounds == {r.id: r.bounds for r in model.reactions if not r.boundary}
+
+
+def test_evaluate_growth_media_without_gapfilling(
+    get_model, template, media_all_aerobic
+):
+    atp_correction = _atp_correction(
+        get_model(["GLCpts_c0"]), template, media_all_aerobic
+    )
+    atp_correction.evaluate_growth_media(no_gapfilling=True)
+    stats = {m.id: s for m, s in atp_correction.media_gapfill_stats.items()}
+    assert stats == {"glc/o2": None, "ac/o2": {"reversed": {}, "new": {}}}
+
+
+def test_build_tests_multiplier_override(get_model, template, media_glucose_aerobic):
+    atp_correction = _atp_correction(get_model(), template, [media_glucose_aerobic])
+
+    def threshold(*args):
+        return atp_correction.build_tests(*args)[1]["threshold"]
+
+    default = threshold()
+    override = {"glc/o2": 2.4}
+    assert threshold(override) == pytest.approx(2 * default)
+    assert override == {"glc/o2": 2.4}
+    assert threshold() == pytest.approx(default)
+    saved = atp_correction.modelutl.get_attributes("ATP_analysis")["tests"]
+    assert saved["glc/o2"]["threshold"] == pytest.approx(default)
+
+
+def test_core_reactions_are_saved(
+    get_model_with_infinite_atp_loop, template, media_glucose_aerobic
+):
+    model = get_model_with_infinite_atp_loop()
+    atp_correction = _atp_correction(model, template, [media_glucose_aerobic])
+    atp_correction.run_atp_correction()
+    assert atp_correction.modelutl.is_core("PFK_c0")
+    assert not atp_correction.modelutl.is_core("Ktex_c0")
