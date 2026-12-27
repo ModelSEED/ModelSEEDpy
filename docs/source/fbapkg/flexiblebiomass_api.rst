@@ -5,7 +5,7 @@ Flexible biomass
 FlexibleBiomassPkg()
 +++++++++++++++++++++
 
-This class constrains metabolites of the biomass reaction and adjusts the objective values:
+This class lets the composition of the biomass reaction change within limits:
 
 .. code-block:: python
 
@@ -18,7 +18,7 @@ This class constrains metabolites of the biomass reaction and adjusts the object
 build_package()
 ----------------------
 
-The drain reactions are created through this function:
+The drain reactions, their constraints and the objective are created through this function:
 
 .. code-block:: python
 
@@ -29,14 +29,21 @@ The drain reactions are created through this function:
 .. code-block:: json
 
  {
-            "flex_coefficient":0.75,
-            "use_rna_class":[-0.75,0.75],
-            "use_dna_class":[-0.75,0.75],
-            "use_protein_class":[-0.75,0.75],
-            "use_energy_class":[-0.1,0.1],
+            "flex_coefficient":[-1,1],
+            "use_rna_class":[-1,1],
+            "use_dna_class":[-1,1],
+            "use_protein_class":[-1,1],
+            "use_energy_class":[-1,1],
+            "add_total_biomass_constraint":true,
+            "set_min_flex_biomass_objective":true
  }
 
 can be supplanted in the ``parameters`` argument by listing the ``key`` to be changed with the new ``value``.
+
+- *flex_coefficient*: how far each compound may move, as fractions of its biomass coefficient. ``1`` lets it be left out entirely, and ``-1`` lets it double.
+- *use_rna_class*, *use_dna_class*, *use_protein_class*, *use_energy_class*: the same for each class, whose compounds then move together. ``None`` lets the compounds of the class move one by one instead.
+- *add_total_biomass_constraint*: keeps the weight of the biomass constant.
+- *set_min_flex_biomass_objective*: **replaces the objective of the model** with one that changes the composition as little as possible. ``set_min_flex_biomass_objective()`` does the same later.
 
 ----------------------
 Accessible content

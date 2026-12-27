@@ -5,7 +5,8 @@ from __future__ import absolute_import
 import logging
 
 logger = logging.getLogger(__name__)
-from optlang.symbolics import Zero, add  # !!! Neither import is ever used
+from cobra.util.context import get_context
+from optlang.symbolics import Zero
 from cobra import Model, Reaction, Metabolite  # !!! Model and Metabolite are never used
 from modelseedpy.fbapkg.basefbapkg import BaseFBAPkg
 from modelseedpy.core.msmodelutl import MSModelUtil
@@ -61,12 +62,13 @@ class FlexibleBiomassPkg(BaseFBAPkg):
             parameters,
             ["bio_rxn_id"],
             {
-                "flex_coefficient": [-0.75, 0.75],
-                "use_rna_class": [-0.75, 0.75],
-                "use_dna_class": [-0.75, 0.75],
-                "use_protein_class": [-0.75, 0.75],
-                "use_energy_class": [-0.1, 0.1],
+                "flex_coefficient": [-1, 1],
+                "use_rna_class": [-1, 1],
+                "use_dna_class": [-1, 1],
+                "use_protein_class": [-1, 1],
+                "use_energy_class": [-1, 1],
                 "add_total_biomass_constraint": True,
+                "set_min_flex_biomass_objective": True,
             },
         )
         if self.parameters["bio_rxn_id"] not in self.model.reactions:
@@ -74,7 +76,7 @@ class FlexibleBiomassPkg(BaseFBAPkg):
         self.parameters["bio_rxn"] = self.model.reactions.get_by_id(
             self.parameters["bio_rxn_id"]
         )
-        newrxns = []
+        self._restore_on_context_exit()
         class_coef = {"rna": {}, "dna": {}, "protein": {}, "energy": {}}
         refcpd = {
             "cpd00001": None,  # Water
@@ -142,7 +144,7 @@ class FlexibleBiomassPkg(BaseFBAPkg):
         # Creating metabolite class constraints
         for met_class in classes:
             if self.parameters["use_" + met_class + "_class"]:
-                add = 0
+                should_add = 0
                 total_coef = 0
                 object_stoichiometry = {}
                 for msid in class_coef[met_class]:
@@ -171,11 +173,11 @@ class FlexibleBiomassPkg(BaseFBAPkg):
                     and refcpd["cpd00012"] != None
                     and refcpd["cpd00001"] != None
                 ):
-                    add = 1
+                    should_add = 1
                     object_stoichiometry[refcpd["cpd00012"]] = total_coef
                     object_stoichiometry[refcpd["cpd00001"]] = total_coef
                 if met_class == "protein" and refcpd["cpd00001"] != None:
-                    add = 1
+                    should_add = 1
                     object_stoichiometry[refcpd["cpd00001"]] = total_coef
                 if (
                     met_class == "energy"
@@ -184,13 +186,13 @@ class FlexibleBiomassPkg(BaseFBAPkg):
                     and refcpd["cpd00067"] != None
                     and refcpd["cpd00009"] != None
                 ):
-                    add = 1
+                    should_add = 1
                     object_stoichiometry[refcpd["cpd00001"]] = -1 * total_coef
                     object_stoichiometry[refcpd["cpd00002"]] = -1 * total_coef
                     object_stoichiometry[refcpd["cpd00009"]] = total_coef
                     object_stoichiometry[refcpd["cpd00067"]] = total_coef
-                if add == 1:
-                    if met_class + "_flex" not in self.new_reactions:
+                if should_add == 1:
+                    if met_class + "_flex" not in self.model.reactions:
                         self.new_reactions[met_class + "_flex"] = Reaction(
                             id=met_class + "_flex",
                             name=met_class + "_flex",
@@ -207,17 +209,45 @@ class FlexibleBiomassPkg(BaseFBAPkg):
                             [self.new_reactions[met_class + "_flex"]]
                         )
                     self.build_constraint(
-                        self.new_reactions[met_class + "_flex"], "flxcls"
+                        self.model.reactions.get_by_id(met_class + "_flex"), "flxcls"
                     )
         if self.parameters["add_total_biomass_constraint"]:
             self.build_constraint(self.parameters["bio_rxn"], "flxbio")
+        if self.parameters["set_min_flex_biomass_objective"]:
+            self.set_min_flex_biomass_objective()
+
+    def _restore_on_context_exit(self):
+        """Inside a ``with model:`` block, make the package forget what it builds there, as the
+        model does."""
+        context = get_context(self.model)
+        if context:
+            constraints = {kind: dict(c) for kind, c in self.constraints.items()}
+
+            def restore():
+                self.constraints = constraints
+
+            context(restore)
+
+    def set_min_flex_biomass_objective(self):
+        """Make the model change its biomass composition as little as possible: minimize the flux
+        through every flex reaction, of single compounds and of classes."""
+        class_ids = [met_class + "_flex" for met_class in classes]
+        coef = {}
+        for rxn in self.model.reactions:
+            if rxn.id.startswith("FLEX_") or rxn.id in class_ids:
+                coef[rxn.forward_variable] = 1
+                coef[rxn.reverse_variable] = 1
+        self.model.objective = self.model.problem.Objective(Zero, direction="min")
+        self.model.objective.set_linear_coefficients(coef)
 
     def build_variable(self, object, type):  # !!! can the function be removed?
         pass
 
     def build_constraint(self, cobra_obj, obj_type):
         if obj_type == "flxbio":
-            # Sum(MW*(vdrn,for-vdrn,ref)) + Sum(massdiff*(vrxn,for-vrxn,ref)) = 0
+            # Sum(massdiff*(vrxn,for-vrxn,rev)) - Sum(MW*(vdrn,for-vdrn,rev)) = 0
+            # Draining a compound adds its mass to the biomass if the biomass reaction consumes it,
+            # and equally if the biomass reaction makes it, because less is given back
             coef = {}
             for metabolite in self.parameters["bio_rxn"].metabolites:
                 if (
@@ -225,9 +255,6 @@ class FlexibleBiomassPkg(BaseFBAPkg):
                     in self.model.reactions
                 ):
                     mw = FBAHelper.metabolite_mw(metabolite)
-                    sign = -1
-                    if self.parameters["bio_rxn"].metabolites[metabolite] > 0:
-                        sign = 1
                     coef[
                         self.model.reactions.get_by_id(
                             "FLEX_"
@@ -235,7 +262,7 @@ class FlexibleBiomassPkg(BaseFBAPkg):
                             + "_"
                             + metabolite.id
                         ).forward_variable
-                    ] = (sign * mw)
+                    ] = -mw
                     coef[
                         self.model.reactions.get_by_id(
                             "FLEX_"
@@ -243,7 +270,7 @@ class FlexibleBiomassPkg(BaseFBAPkg):
                             + "_"
                             + metabolite.id
                         ).reverse_variable
-                    ] = (-1 * sign * mw)
+                    ] = mw
             for met_class in classes:
                 if met_class + "_flex" in self.model.reactions:
                     massdiff = 0
@@ -289,6 +316,13 @@ class FlexibleBiomassPkg(BaseFBAPkg):
                     1
                 ]
                 object = cobra_obj
+            # Removing what an earlier build with another range left behind
+            for kind in ("f" + obj_type, "r" + obj_type):
+                if cobra_obj.id in self.constraints[kind]:
+                    self.model.remove_cons_vars(
+                        self.constraints[kind].pop(cobra_obj.id)
+                    )
+            object.bounds = (-1000, 1000)
             if first_entry == second_entry:
                 # If the value is positive, lock in the forward variable and set the reverse to zero
                 if first_entry > 0:
@@ -427,7 +461,7 @@ class FlexibleBiomassPkg(BaseFBAPkg):
                         {biovar: -first_entry, object.reverse_variable: -1},
                         cobra_obj,
                     )
-                    object.lower_bound = 0
+                    object.upper_bound = 0
                 else:
                     super().build_constraint(
                         "r" + obj_type,
@@ -436,5 +470,5 @@ class FlexibleBiomassPkg(BaseFBAPkg):
                         {biovar: -first_entry, object.forward_variable: -1},
                         cobra_obj,
                     )
-                    object.upper_bound = 0
+                    object.lower_bound = 0
             return const
