@@ -131,7 +131,10 @@ class BaseFBAPkg:
             name = cobra_obj
         else:
             name = cobra_obj.id
-        if name not in self.variables[obj_type]:
+        # an object the solver has dropped (built in a "with model:" block that has exited)
+        # has no problem any more, and is built again
+        existing = self.variables[obj_type].get(name)
+        if existing is None or existing.problem is None:
             self.variables[obj_type][name] = self.model.problem.Variable(
                 name + "_" + obj_type, lb=lower_bound, ub=upper_bound, type=vartype
             )
@@ -149,8 +152,9 @@ class BaseFBAPkg:
             name = cobra_obj
         else:
             name = cobra_obj.id
-        if name in self.constraints[obj_type]:
-            self.model.remove_cons_vars(self.constraints[obj_type][name])
+        existing = self.constraints[obj_type].get(name)
+        if existing is not None and existing.problem is not None:
+            self.model.remove_cons_vars(existing)
         self.constraints[obj_type][name] = self.model.problem.Constraint(
             Zero, lb=lower_bound, ub=upper_bound, name=name + "_" + obj_type
         )

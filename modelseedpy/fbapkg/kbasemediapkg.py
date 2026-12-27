@@ -68,21 +68,10 @@ class KBaseMediaPkg(BaseFBAPkg):
                         if met in exchange_hash:
                             exchange_hash[met].lower_bound = -1 * mediacpd.maxFlux
                             exchange_hash[met].upper_bound = -1 * mediacpd.minFlux
-                            if (
-                                self.pkgmgr != None
-                                and "FullThermoPkg" in self.pkgmgr.packages
-                            ):
-                                logger.info("FullThermo constrained compound: ", met.id)
-                                if (
-                                    met.id in self.variables["logconc"]
-                                    and met.compartment[0:1] == "e"
-                                ):
-                                    if mediacpd.concentration != 0.001:
-                                        self.variables["logconc"][met.id].lb = ln(
-                                            mediacpd.concentration
-                                        )
-                                        self.variables["logconc"][met.id].ub = ln(
-                                            mediacpd.concentration
-                                        )
                 else:
                     logger.info(f"Media compound: {mediacpd.id} not found in model.")
+
+        # The concentration variables belong to FullThermoPkg
+        full_thermo = self.pkgmgr.getpkg("FullThermoPkg", False)
+        if full_thermo:
+            full_thermo.set_media_concentrations(self.parameters["media"])
