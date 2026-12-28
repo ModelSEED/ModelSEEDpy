@@ -1014,6 +1014,7 @@ class MSModelUtil:
                         "use_protein_class": None,
                         "use_energy_class": [0, 1],
                         "add_total_biomass_constraint": False,
+                        "set_min_flex_biomass_objective": False,
                     }
                 )
 
